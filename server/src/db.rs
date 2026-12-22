@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::embedder::EMBEDDING_DIM;
 use crate::error::AppError;
@@ -15,8 +15,9 @@ use crate::error::AppError;
 /// 当前库结构版本（`PRAGMA user_version`）。
 /// v0 → v1：旧 `chunks(vector BLOB)` 升级为 documents / chunks / chunk_vectors(vec0)；
 /// v1 → v2：新增 `chat_sessions`；v2 → v3：复习记录加入 SM-2 字段；
-/// v3 → v4：`chat_sessions` 主键改为 `(user_id, id)`，支持不同账号使用相同会话 id。
-pub const SCHEMA_VERSION: i64 = 4;
+/// v3 → v4：`chat_sessions` 主键改为 `(user_id, id)`，支持不同账号使用相同会话 id；
+/// v4 → v5：`documents` 新增 `embed_model`，按文档记录生成向量时的嵌入模型指纹。
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// 数据库文件旁自动备份目录名。
 const BACKUP_DIR: &str = "backups";
@@ -222,6 +223,7 @@ CREATE TABLE IF NOT EXISTS documents (
     size_bytes      INTEGER,
     mime            TEXT,
     embedding_dim   INTEGER,
+    embed_model     TEXT,
     indexed_at      TEXT NOT NULL DEFAULT '',
     UNIQUE (source, collection_id)
 );
@@ -454,8 +456,15 @@ impl Db {
     }
 
     /// 用指定快照覆盖当前数据库（SQLite Online Backup API，在线恢复，无需停进程）。
-    /// 恢复前先为当前库生成 `pre-restore-*.db` 快照（保留最近 3 份）以便回退。
+    ///
+    /// 安全流程：
+    /// 1. 把备份复制到系统临时目录，在临时副本上做完整校验（quick_check、Studia 表结构）与迁移；
+    ///    校验失败直接中止，绝不触碰线上库；
+    /// 2. 为线上库生成 `pre-restore-*.db` 快照，失败则中止恢复；
+    /// 3. 用 Backup API 把已迁移的临时副本写入线上库，并校验 quick_check / user_version；
+    /// 4. 任一步在覆盖后失败，自动从 `pre-restore-*.db` 回滚并返回带回滚结果的错误。
     pub fn restore_from(&self, source: &Path) -> anyhow::Result<()> {
+        register_vec_extension();
         let path = self
             .path
             .as_ref()
@@ -463,41 +472,111 @@ impl Db {
         if !source.is_file() {
             anyhow::bail!("备份文件不存在：{}", source.display());
         }
-        let src = Connection::open(source)
-            .map_err(|error| anyhow::anyhow!("无法打开备份文件：{error}"))?;
-        let check: String = src
+
+        // 1) 在临时目录的副本上校验 + 迁移，任何失败都不影响线上库。
+        let temp_dir = TempRestoreDir(std::env::temp_dir().join(format!(
+            "studia-restore-{}-{}",
+            std::process::id(),
+            new_id()
+        )));
+        std::fs::create_dir_all(&temp_dir.0)
+            .map_err(|error| anyhow::anyhow!("无法创建恢复临时目录：{error}"))?;
+        let temp_path = temp_dir.0.join("restore-copy.db");
+        std::fs::copy(source, &temp_path)
+            .map_err(|error| anyhow::anyhow!("无法复制备份文件到临时目录：{error}"))?;
+
+        let temp_conn = Connection::open(&temp_path)
+            .map_err(|error| anyhow::anyhow!("无法打开备份临时副本：{error}"))?;
+        apply_pragmas(&temp_conn, true);
+        let check: String = temp_conn
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .map_err(|error| anyhow::anyhow!("备份文件不是有效的 SQLite 数据库：{error}"))?;
         if !check.eq_ignore_ascii_case("ok") {
             anyhow::bail!("备份文件完整性检查未通过：{check}");
         }
+        for table in ["users", "app_settings", "study_plans"] {
+            let exists: i64 = temp_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .map_err(|error| anyhow::anyhow!("检查备份表结构失败：{error}"))?;
+            if exists == 0 {
+                anyhow::bail!("备份文件不是 Studia 数据库（缺少表 `{table}`）");
+            }
+        }
+        let version: i64 = temp_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        migrate_connection(&temp_conn, version)
+            .map_err(|error| anyhow::anyhow!("备份迁移失败，已中止恢复：{error:#}"))?;
 
+        // 2) 写锁内：先做恢复前快照（失败即中止），再把已迁移的临时副本写入线上库。
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
-        match backup_to(path, &guard, "pre-restore") {
-            Ok(dest) => tracing::info!(path = %dest.display(), "pre-restore snapshot written"),
-            Err(error) => tracing::warn!(%error, "pre-restore snapshot failed; continue restore"),
+        let pre_restore = match backup_to(path, &guard, "pre-restore") {
+            Ok(dest) => {
+                tracing::info!(path = %dest.display(), "pre-restore snapshot written");
+                dest
+            }
+            Err(error) => {
+                anyhow::bail!("恢复前快照失败，已中止恢复：{error:#}");
+            }
+        };
+
+        let restore_result: anyhow::Result<()> = (|| {
+            {
+                let backup = rusqlite::backup::Backup::new(&temp_conn, &mut guard)
+                    .map_err(|error| anyhow::anyhow!("初始化恢复失败：{error}"))?;
+                backup
+                    .run_to_completion(256, Duration::from_millis(5), None)
+                    .map_err(|error| anyhow::anyhow!("恢复失败：{error}"))?;
+            }
+            // 3) 恢复后校验：完整性 + schema 版本（临时副本已迁移到当前版本）。
+            let check: String = guard
+                .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                .map_err(|error| anyhow::anyhow!("恢复后完整性检查失败：{error}"))?;
+            if !check.eq_ignore_ascii_case("ok") {
+                anyhow::bail!("恢复后完整性检查未通过：{check}");
+            }
+            let restored_version: i64 = guard
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(|error| anyhow::anyhow!("读取恢复后 schema 版本失败：{error}"))?;
+            if restored_version != SCHEMA_VERSION {
+                anyhow::bail!(
+                    "恢复后 schema 版本异常：期望 {SCHEMA_VERSION}，实际 {restored_version}"
+                );
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = restore_result {
+            // 4) 覆盖已开始后失败：自动从恢复前快照回滚线上库。
+            let rollback = backup_file_into_connection(&pre_restore, &mut guard);
+            drop(guard);
+            return Err(match rollback {
+                Ok(()) => anyhow::anyhow!(
+                    "恢复失败，已从恢复前快照回滚（{}）：{error:#}",
+                    pre_restore.display()
+                ),
+                Err(rollback_error) => anyhow::anyhow!(
+                    "恢复失败且回滚失败（恢复前快照：{}）：{error:#}；回滚错误：{rollback_error:#}",
+                    pre_restore.display()
+                ),
+            });
         }
-        {
-            let backup = rusqlite::backup::Backup::new(&src, &mut guard)
-                .map_err(|error| anyhow::anyhow!("初始化恢复失败：{error}"))?;
-            backup
-                .run_to_completion(256, Duration::from_millis(5), None)
-                .map_err(|error| anyhow::anyhow!("恢复失败：{error}"))?;
-        }
-        // 快照可能来自旧 schema：恢复后补跑迁移并清理过期会话。
-        let version: i64 = guard
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap_or(0);
-        if let Err(error) = migrate_connection(&guard, version) {
-            tracing::warn!(%error, "post-restore migration failed");
-        }
+
         let _ = cleanup_expired_sessions(&guard);
         drop(guard);
         let _ = prune_backups(&backup_dir_for(path), "pre-restore-", 3);
-        tracing::info!(source = %source.display(), "database restored from snapshot");
+        tracing::info!(
+            source = %source.display(),
+            pre_restore = %pre_restore.display(),
+            "database restored from snapshot"
+        );
         Ok(())
     }
 
@@ -539,6 +618,27 @@ impl Db {
         items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
         Ok(items)
     }
+}
+
+/// 恢复流程的临时目录守卫：无论成功失败，离开作用域时整体清理。
+struct TempRestoreDir(PathBuf);
+
+impl Drop for TempRestoreDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 把磁盘上的 SQLite 快照整体写回目标连接（恢复失败时回滚用）。
+fn backup_file_into_connection(source: &Path, target: &mut Connection) -> anyhow::Result<()> {
+    let src = Connection::open(source)
+        .map_err(|error| anyhow::anyhow!("无法打开快照 {}：{error}", source.display()))?;
+    let backup = rusqlite::backup::Backup::new(&src, target)
+        .map_err(|error| anyhow::anyhow!("初始化回滚失败：{error}"))?;
+    backup
+        .run_to_completion(256, Duration::from_millis(5), None)
+        .map_err(|error| anyhow::anyhow!("回滚失败：{error}"))?;
+    Ok(())
 }
 
 fn entry_from_path(path: &Path) -> BackupEntry {
@@ -595,6 +695,34 @@ fn migrate_connection(conn: &Connection, from_version: i64) -> anyhow::Result<bo
     if from_version < 4 && chat_sessions_has_legacy_pk(conn)? {
         rebuild_chat_sessions_primary_key(conn)?;
         migrated = true;
+    }
+    // v5：documents 按文档记录嵌入模型指纹；老库用全局指纹回填已有文档。
+    if from_version < 5 {
+        // 先确保知识库表存在（新建的 documents 已带 embed_model 列）。
+        conn.execute_batch(KB_SCHEMA)?;
+        if !table_has_column(conn, "documents", "embed_model")? {
+            conn.execute("ALTER TABLE documents ADD COLUMN embed_model TEXT", [])?;
+            migrated = true;
+        }
+        let fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'kb_embed_fingerprint'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(fingerprint) = fingerprint
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            let updated = conn.execute(
+                "UPDATE documents SET embed_model = ?1 WHERE embed_model IS NULL",
+                params![fingerprint],
+            )?;
+            if updated > 0 {
+                migrated = true;
+            }
+        }
     }
     // 幂等兜底：确保知识库表与虚表存在；版本号推进到当前值。
     conn.execute_batch(KB_SCHEMA)?;
@@ -1127,5 +1255,158 @@ mod restore_tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(table, 1);
+    }
+
+    #[test]
+    fn restore_rejects_non_studia_sqlite_and_keeps_live_data() {
+        let dir = crate::test_util::TestDir::new("restore_reject_foreign");
+        let db_path = dir.join("studia.db");
+        let db = Db::open(db_path.to_str().unwrap()).expect("open");
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('probe', 'live', '2026-01-01')",
+                [],
+            )
+        })
+        .unwrap();
+
+        let foreign = dir.join("foreign.db");
+        {
+            let conn = Connection::open(&foreign).expect("open foreign");
+            conn.execute_batch("CREATE TABLE foo (x INTEGER); INSERT INTO foo VALUES (1);")
+                .expect("create foreign schema");
+        }
+        let error = db
+            .restore_from(&foreign)
+            .expect_err("random sqlite db with table foo must be rejected");
+        assert!(
+            format!("{error:#}").contains("不是 Studia"),
+            "unexpected error: {error:#}"
+        );
+
+        let value: String = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT value FROM app_settings WHERE key = 'probe'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(value, "live", "被拒绝的恢复不得改动线上库数据");
+    }
+
+    #[test]
+    fn restore_writes_pre_restore_snapshot_on_success() {
+        let dir = crate::test_util::TestDir::new("restore_pre_snapshot");
+        let db_path = dir.join("studia.db");
+        let db = Db::open(db_path.to_str().unwrap()).expect("open");
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('probe', 'v1', '2026-01-01')",
+                [],
+            )
+        })
+        .unwrap();
+        let entry = db.backup_now().expect("backup");
+        db.with(|conn| conn.execute("UPDATE app_settings SET value = 'v2' WHERE key = 'probe'", []))
+            .unwrap();
+
+        let snapshot = db.backups_dir().unwrap().join(&entry.name);
+        db.restore_from(&snapshot).expect("restore");
+
+        let backups_dir = db.backups_dir().expect("backups dir");
+        let names: Vec<String> = std::fs::read_dir(&backups_dir)
+            .expect("read backups")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("pre-restore-") && name.ends_with(".db")),
+            "恢复前必须写入 pre-restore 快照：{names:?}"
+        );
+        let value: String = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT value FROM app_settings WHERE key = 'probe'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(value, "v1");
+    }
+
+    #[test]
+    fn restore_migrates_older_schema_backup_to_current_version() {
+        let dir = crate::test_util::TestDir::new("restore_old_schema");
+        let old_path = dir.join("old-v4.db");
+        register_vec_extension();
+        {
+            let conn = Connection::open(&old_path).expect("open old backup");
+            conn.execute_batch(SCHEMA).expect("base schema");
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    collection_id TEXT NOT NULL DEFAULT 'default',
+                    sha256 TEXT,
+                    size_bytes INTEGER,
+                    mime TEXT,
+                    embedding_dim INTEGER,
+                    indexed_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE (source, collection_id)
+                );
+                CREATE TABLE chunks (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL,
+                    chunk_path TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO app_settings (key, value, updated_at)
+                    VALUES ('kb_embed_fingerprint', 'http://127.0.0.1:9932/v1|bge-m3', '2026-01-01');
+                INSERT INTO documents (id, source, collection_id, embedding_dim, indexed_at)
+                    VALUES ('doc-1', 'old.md', 'default', 1024, '2026-01-01');
+                INSERT INTO chunks (id, document_id, text, chunk_path)
+                    VALUES ('chunk-1', 'doc-1', '旧正文', '');
+                PRAGMA user_version = 4;",
+            )
+            .expect("old v4 schema");
+        }
+
+        let db_path = dir.join("studia.db");
+        let db = Db::open(db_path.to_str().unwrap()).expect("open live");
+        db.restore_from(&old_path).expect("restore old backup");
+
+        let (version, has_column, embed_model, chunk_text): (i64, i64, Option<String>, String) = db
+            .with(|conn| {
+                let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                let has_column: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('documents') WHERE name = 'embed_model'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let embed_model: Option<String> = conn.query_row(
+                    "SELECT embed_model FROM documents WHERE id = 'doc-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let chunk_text: String = conn.query_row(
+                    "SELECT text FROM chunks WHERE id = 'chunk-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((version, has_column, embed_model, chunk_text))
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "旧备份恢复后应迁移到当前 schema 版本");
+        assert_eq!(has_column, 1, "v5 迁移应补上 documents.embed_model 列");
+        assert_eq!(
+            embed_model.as_deref(),
+            Some("http://127.0.0.1:9932/v1|bge-m3"),
+            "已有文档应按全局指纹回填 embed_model"
+        );
+        assert_eq!(chunk_text, "旧正文", "迁移不应丢失数据");
     }
 }

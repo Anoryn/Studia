@@ -2,7 +2,7 @@
 //! 登录后跨设备 / 重装不丢，离线时前端仍只用本地 store。
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, put},
     Json, Router,
 };
@@ -16,6 +16,40 @@ use crate::{auth::AuthUser, db, error::AppError, state::AppState};
 const MAX_SESSION_DATA_CHARS: usize = 4 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const LIST_LIMIT: i64 = 200;
+const MAX_LIST_LIMIT: i64 = 1000;
+
+#[derive(Debug, Deserialize)]
+pub struct ListSessionsQuery {
+    /// 分页游标：`"{updated_at}:{id}"`（上一页最后一条）。
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+fn parse_cursor(cursor: &str) -> Result<(i64, String), AppError> {
+    let (updated_at, id) = cursor
+        .split_once(':')
+        .ok_or_else(|| AppError::bad_request("cursor 格式无效"))?;
+    let updated_at = updated_at
+        .parse::<i64>()
+        .map_err(|_| AppError::bad_request("cursor 格式无效"))?;
+    if id.is_empty() {
+        return Err(AppError::bad_request("cursor 格式无效"));
+    }
+    Ok((updated_at, id.to_string()))
+}
+
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, Value)> {
+    let id: String = row.get(0)?;
+    let updated_at: i64 = row.get(3)?;
+    let value = json!({
+        "id": id.clone(),
+        "title": row.get::<_, String>(1)?,
+        "pinned": row.get::<_, i64>(2)? != 0,
+        "updatedAt": updated_at,
+        "data": row.get::<_, String>(4)?,
+    });
+    Ok((updated_at, id, value))
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -36,26 +70,67 @@ pub struct UpsertSessionRequest {
 async fn list_sessions(
     AuthUser { id: user_id, .. }: AuthUser,
     State(state): State<AppState>,
+    Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, title, pinned, updated_at, data FROM chat_sessions
-             WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, LIST_LIMIT], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "title": row.get::<_, String>(1)?,
-                    "pinned": row.get::<_, i64>(2)? != 0,
-                    "updatedAt": row.get::<_, i64>(3)?,
-                    "data": row.get::<_, String>(4)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
-    Ok(Json(json!({ "items": items })))
+    let limit = query.limit.unwrap_or(LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+    let cursor = match query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(parse_cursor(raw)?),
+        None => None,
+    };
+
+    let (items, next_cursor) = state
+        .db
+        .with_read_conn(|conn| {
+            let fetch_limit = limit + 1;
+            let mut rows: Vec<(i64, String, Value)> = Vec::new();
+            match &cursor {
+                Some((cursor_updated_at, cursor_id)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, title, pinned, updated_at, data FROM chat_sessions
+                         WHERE user_id = ?1
+                           AND (updated_at < ?2 OR (updated_at = ?2 AND id < ?3))
+                         ORDER BY updated_at DESC, id DESC LIMIT ?4",
+                    )?;
+                    let mapped = stmt.query_map(
+                        params![user_id, cursor_updated_at, cursor_id, fetch_limit],
+                        session_row,
+                    )?;
+                    for row in mapped {
+                        rows.push(row?);
+                    }
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, title, pinned, updated_at, data FROM chat_sessions
+                         WHERE user_id = ?1 ORDER BY updated_at DESC, id DESC LIMIT ?2",
+                    )?;
+                    let mapped = stmt.query_map(params![user_id, fetch_limit], session_row)?;
+                    for row in mapped {
+                        rows.push(row?);
+                    }
+                }
+            }
+            let has_more = rows.len() as i64 > limit;
+            if has_more {
+                rows.truncate(limit as usize);
+            }
+            let next_cursor = if has_more {
+                rows.last()
+                    .map(|(updated_at, id, _)| format!("{updated_at}:{id}"))
+            } else {
+                None
+            };
+            let items: Vec<Value> = rows.into_iter().map(|(_, _, value)| value).collect();
+            Ok((items, next_cursor))
+        })
+        .map_err(AppError::internal)?;
+
+    Ok(Json(json!({ "items": items, "nextCursor": next_cursor })))
 }
 
 async fn upsert_session(
@@ -149,7 +224,16 @@ mod tests {
             .await
             .expect("upsert again");
 
-        let Json(list) = list_sessions(auth.clone(), State(state.clone())).await.expect("list");
+        let Json(list) = list_sessions(
+            auth.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: None,
+                limit: None,
+            }),
+        )
+        .await
+        .expect("list");
         let items = list["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "同一 id 应 upsert 而不是新增");
         assert_eq!(items[0]["title"], "改名后");
@@ -161,7 +245,16 @@ mod tests {
             username: "other".to_string(),
             nickname: "other".to_string(),
         };
-        let Json(other_list) = list_sessions(other.clone(), State(state.clone())).await.expect("other list");
+        let Json(other_list) = list_sessions(
+            other.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: None,
+                limit: None,
+            }),
+        )
+        .await
+        .expect("other list");
         assert!(other_list["items"].as_array().unwrap().is_empty());
         delete_session(other, State(state.clone()), Path("s1".into())).await.expect("other delete");
         assert!(session_exists(&state.db, &auth.id, "s1"));
@@ -170,6 +263,88 @@ mod tests {
         assert!(!session_exists(&state.db, &auth.id, "s1"));
         // 重复删除幂等
         delete_session(auth.clone(), State(state.clone()), Path("s1".into())).await.expect("idempotent");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_paginates_with_cursor() {
+        let state = test_state();
+        let auth = test_auth_user();
+        for (id, updated_at) in [("s1", 100), ("s2", 200), ("s3", 200), ("s4", 300)] {
+            upsert_session(
+                auth.clone(),
+                State(state.clone()),
+                Path(id.into()),
+                Json(body(id, updated_at)),
+            )
+            .await
+            .expect("upsert");
+        }
+
+        // 排序：updated_at DESC, id DESC → s4(300), s3(200), s2(200), s1(100)
+        let Json(first) = list_sessions(
+            auth.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: None,
+                limit: Some(2),
+            }),
+        )
+        .await
+        .expect("first page");
+        let ids: Vec<&str> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["s4", "s3"]);
+        let cursor = first["nextCursor"].as_str().expect("nextCursor").to_string();
+        assert_eq!(cursor, "200:s3");
+
+        let Json(second) = list_sessions(
+            auth.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: Some(cursor),
+                limit: Some(2),
+            }),
+        )
+        .await
+        .expect("second page");
+        let ids: Vec<&str> = second["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["s2", "s1"]);
+        assert!(second["nextCursor"].is_null(), "最后一页 nextCursor 应为 null");
+
+        // 不传参数：默认第一页，nextCursor 为 null
+        let Json(all) = list_sessions(
+            auth.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: None,
+                limit: None,
+            }),
+        )
+        .await
+        .expect("default list");
+        assert_eq!(all["items"].as_array().unwrap().len(), 4);
+        assert!(all["nextCursor"].is_null());
+
+        let err = list_sessions(
+            auth.clone(),
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                cursor: Some("bad".into()),
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
     }
 
     #[tokio::test]

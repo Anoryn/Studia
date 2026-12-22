@@ -41,6 +41,28 @@ const IMAGE_OCR_SYSTEM_PROMPT: &str = "你是一个严谨的 OCR 与版面理解
 
 const IMAGE_OCR_USER_PROMPT: &str = "请识别并提取这张图片中的全部文字内容，按 Markdown 输出。";
 
+/// 同步文件解析（PDF / Office / 纯文本读取）并发上限：最多 2 个并行，避免大文件解析占满阻塞线程池与内存。
+static PARSE_LIMIT: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn parse_limit() -> &'static tokio::sync::Semaphore {
+    PARSE_LIMIT.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+/// 把同步解析放进阻塞线程池执行（不卡住 tokio worker），并用信号量限制并发数。
+async fn run_blocking_parse<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let _permit = parse_limit()
+        .acquire()
+        .await
+        .map_err(|_| "解析任务调度失败".to_string())?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| format!("解析任务异常终止：{error}"))?
+}
+
 fn kind_label(kind: DocKind) -> &'static str {
     match kind {
         DocKind::Markdown | DocKind::PlainText => "纯文本 / Markdown",
@@ -412,7 +434,12 @@ async fn ingest_file(
     }
 
     let (content, chunk_kind) = if kind == DocKind::Pdf {
-        match pdf_extract::extract_text(path) {
+        let parse_path = path.to_path_buf();
+        let parsed = run_blocking_parse(move || {
+            pdf_extract::extract_text(&parse_path).map_err(|error| error.to_string())
+        })
+        .await;
+        match parsed {
             Ok(text) => {
                 let cleaned = normalize_pdf_text(&text);
                 if cleaned.trim().is_empty() {
@@ -431,7 +458,9 @@ async fn ingest_file(
             }
         }
     } else if kind == DocKind::Docx {
-        match extract_docx_text(path) {
+        let parse_path = path.to_path_buf();
+        let parsed = run_blocking_parse(move || extract_docx_text(&parse_path)).await;
+        match parsed {
             Ok(text) => {
                 let cleaned = normalize_pdf_text(&text);
                 if cleaned.trim().is_empty() {
@@ -450,7 +479,9 @@ async fn ingest_file(
             }
         }
     } else if kind == DocKind::Pptx {
-        match extract_pptx_text(path) {
+        let parse_path = path.to_path_buf();
+        let parsed = run_blocking_parse(move || extract_pptx_text(&parse_path)).await;
+        match parsed {
             Ok(text) => {
                 let cleaned = normalize_pdf_text(&text);
                 if cleaned.trim().is_empty() {
@@ -469,7 +500,9 @@ async fn ingest_file(
             }
         }
     } else if kind == DocKind::Xlsx {
-        match extract_xlsx_text(path) {
+        let parse_path = path.to_path_buf();
+        let parsed = run_blocking_parse(move || extract_xlsx_text(&parse_path)).await;
+        match parsed {
             Ok(text) => {
                 let cleaned = normalize_pdf_text(&text);
                 if cleaned.trim().is_empty() {
@@ -530,14 +563,23 @@ async fn ingest_file(
             }
         }
     } else {
-        let bytes = std::fs::read(path).map_err(|error| IngestError::FileError {
-            source: source.clone(),
-            error: format!("cannot read {}: {error}", path.display()),
-        })?;
-        let content = String::from_utf8(bytes).map_err(|_| IngestError::FileError {
-            source: source.clone(),
-            error: format!("{} is not valid UTF-8", path.display()),
-        })?;
+        let parse_path = path.to_path_buf();
+        let parsed = run_blocking_parse(move || {
+            let bytes = std::fs::read(&parse_path)
+                .map_err(|error| format!("cannot read {}: {error}", parse_path.display()))?;
+            String::from_utf8(bytes)
+                .map_err(|_| format!("{} is not valid UTF-8", parse_path.display()))
+        })
+        .await;
+        let content = match parsed {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(IngestError::FileError {
+                    source: source.clone(),
+                    error,
+                });
+            }
+        };
         (content, kind)
     };
 
@@ -631,8 +673,15 @@ async fn ingest_file(
         }
         Err(error) => tracing::warn!(source = %source, %error, "failed to hash document; metadata skipped"),
     }
-    // 记录「当前向量是用哪个嵌入模型生成的」，设置页据此提示是否需要重建索引。
-    crate::settings::mark_embed_fingerprint(state);
+    // 记录「这份文档的向量是用哪个嵌入模型生成的」，设置页按文档粒度判断是否需要重建索引。
+    let embed_fingerprint = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+    if let Err(error) = state
+        .store
+        .set_document_embed_model(&source, collection_id, &embed_fingerprint)
+        .await
+    {
+        tracing::warn!(source = %source, error = %format!("{error:#}"), "failed to persist document embed fingerprint");
+    }
 
     tracing::info!(
         source = %source,
@@ -1475,36 +1524,58 @@ fn classify_delete_result(
     }
 }
 
-/// `POST /api/kb/reindex`：用当前嵌入模型重新向量化全部切片并原子替换向量表。
+/// 并发重建保护：同一时刻只允许一个全量重建任务在跑。
+static REINDEX_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// `POST /api/kb/reindex`：用当前嵌入模型重新向量化全部切片并替换向量表。
 /// 换过嵌入模型（同维度）后调用；不同维度会被 `embed_batch` 的维度校验直接拒绝。
 pub async fn reindex_vectors(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let chunks = state.store.all_chunk_texts().map_err(AppError::internal)?;
-    let mut vectors: Vec<(String, String, Vec<f32>)> = Vec::with_capacity(chunks.len());
+    let lock = REINDEX_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _reindex_guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return Err(AppError::bad_request("向量索引重建正在进行中，请稍后再试")),
+    };
+
+    let fingerprint = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+    let mut vectors: Vec<(String, String, Vec<f32>)> = Vec::new();
 
     const EMBED_BATCH_SIZE: usize = 8;
-    for batch in chunks.chunks(EMBED_BATCH_SIZE) {
-        let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
-        let embedded = state.embedder.embed_batch(&texts).await.map_err(|error| {
-            AppError::upstream(format!("重建向量索引失败（嵌入服务）：{error:#}"))
-        })?;
-        if embedded.len() != texts.len() {
-            return Err(AppError::internal(anyhow::anyhow!(
-                "embedding service returned {} vectors for {} chunks",
-                embedded.len(),
-                texts.len()
-            )));
-        }
-        for ((chunk_id, collection_id, _), vector) in batch.iter().zip(embedded) {
-            vectors.push((chunk_id.clone(), collection_id.clone(), vector));
+    const TEXT_PAGE_SIZE: usize = 256;
+    let mut after_rowid = 0_i64;
+    loop {
+        let page = state
+            .store
+            .chunk_texts_page(after_rowid, TEXT_PAGE_SIZE)
+            .map_err(AppError::internal)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after_rowid = last.0;
+        for batch in page.chunks(EMBED_BATCH_SIZE) {
+            let texts: Vec<String> = batch.iter().map(|(_, _, _, text)| text.clone()).collect();
+            let embedded = state.embedder.embed_batch(&texts).await.map_err(|error| {
+                AppError::upstream(format!("重建向量索引失败（嵌入服务）：{error:#}"))
+            })?;
+            if embedded.len() != texts.len() {
+                return Err(AppError::internal(anyhow::anyhow!(
+                    "embedding service returned {} vectors for {} chunks",
+                    embedded.len(),
+                    texts.len()
+                )));
+            }
+            for ((_, chunk_id, collection_id, _), vector) in batch.iter().zip(embedded) {
+                vectors.push((chunk_id.clone(), collection_id.clone(), vector));
+            }
         }
     }
 
+    // 单事务按 chunk 逐个替换（仅写仍存在的 chunk），并统一更新文档级模型指纹。
     let count = state
         .store
-        .replace_all_vectors(&vectors)
+        .replace_vectors_for_chunks(&vectors, &fingerprint)
         .await
         .map_err(AppError::internal)?;
     crate::settings::mark_embed_fingerprint(&state);

@@ -65,52 +65,59 @@ async fn search(
         return Ok(Json(json!({ "keyword": "", "items": [] })));
     }
     let keyword_for_db = keyword.clone();
-    let items: Vec<Value> = state.db.with(|conn| {
-        let pattern = like_pattern(&keyword_for_db);
-        let mut items: Vec<Value> = Vec::new();
+    let items: Vec<Value> = state
+        .db
+        .with_read_conn(|conn| {
+            let pattern = like_pattern(&keyword_for_db);
+            let mut items: Vec<Value> = Vec::new();
 
-        // 知识库文档：标题匹配 + 切片内容匹配（按文档去重）
-        let mut stmt = conn.prepare(
-            "SELECT source FROM documents WHERE source LIKE ?1 ESCAPE '\\'
-             ORDER BY indexed_at DESC LIMIT ?2",
-        )?;
-        let docs: Vec<String> = stmt
-            .query_map(params![pattern, LIMIT_PER_KIND], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for source in docs {
-            items.push(json!({
-                "kind": "document",
-                "id": source,
-                "title": source,
-                "snippet": "知识库文档",
-                "route": "/documents",
-            }));
-        }
-        let mut stmt = conn.prepare(
-            "SELECT d.source, c.text FROM chunks c JOIN documents d ON d.id = c.document_id
-             WHERE c.text LIKE ?1 ESCAPE '\\' LIMIT 40",
-        )?;
-        let chunk_hits: Vec<(String, String)> = stmt
-            .query_map(params![pattern], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut seen_docs: std::collections::HashSet<String> = items
-            .iter()
-            .filter_map(|item| item["title"].as_str().map(str::to_string))
-            .collect();
-        let mut content_docs = 0;
-        for (source, text) in chunk_hits {
-            if content_docs >= LIMIT_PER_KIND || !seen_docs.insert(source.clone()) {
-                continue;
+            // 知识库文档：标题匹配 + 切片内容匹配（按文档 id 去重）
+            let mut stmt = conn.prepare(
+                "SELECT id, collection_id, source FROM documents WHERE source LIKE ?1 ESCAPE '\\'
+                 ORDER BY indexed_at DESC LIMIT ?2",
+            )?;
+            let docs: Vec<(String, String, String)> = stmt
+                .query_map(params![pattern, LIMIT_PER_KIND], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut seen_docs: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (doc_id, collection_id, source) in docs {
+                seen_docs.insert(doc_id.clone());
+                items.push(json!({
+                    "kind": "document",
+                    "id": doc_id,
+                    "collectionId": collection_id,
+                    "title": source,
+                    "snippet": "知识库文档",
+                    "route": "/documents",
+                }));
             }
-            items.push(json!({
-                "kind": "document",
-                "id": source,
-                "title": source,
-                "snippet": snippet(&text, &keyword, 36),
-                "route": "/documents",
-            }));
-            content_docs += 1;
-        }
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.collection_id, d.source, c.text FROM chunks c
+                 JOIN documents d ON d.id = c.document_id
+                 WHERE c.text LIKE ?1 ESCAPE '\\' LIMIT 40",
+            )?;
+            let chunk_hits: Vec<(String, String, String, String)> = stmt
+                .query_map(params![pattern], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut content_docs = 0;
+            for (doc_id, collection_id, source, text) in chunk_hits {
+                if content_docs >= LIMIT_PER_KIND || !seen_docs.insert(doc_id.clone()) {
+                    continue;
+                }
+                items.push(json!({
+                    "kind": "document",
+                    "id": doc_id,
+                    "collectionId": collection_id,
+                    "title": source,
+                    "snippet": snippet(&text, &keyword, 36),
+                    "route": "/documents",
+                }));
+                content_docs += 1;
+            }
 
         // 错题
         let mut stmt = conn.prepare(
@@ -247,8 +254,9 @@ async fn search(
             }));
         }
 
-        Ok::<Vec<Value>, rusqlite::Error>(items)
-    })?;
+            Ok::<Vec<Value>, rusqlite::Error>(items)
+        })
+        .map_err(AppError::internal)?;
 
     Ok(Json(json!({ "keyword": keyword, "items": items })))
 }

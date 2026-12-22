@@ -487,6 +487,33 @@ fn prepare_for_update(
     std::thread::sleep(Duration::from_millis(350));
 }
 
+/// 更新安装失败后由前端调用：把 `prepare_for_update` 停掉的模型与后端服务重新拉起。
+/// 返回后端当前是否在运行（复用已在监听的端口也算运行）。
+#[tauri::command]
+fn resume_services_after_update_failure(
+    backend: tauri::State<'_, BackendProcess>,
+    models: tauri::State<'_, ModelProcesses>,
+) -> bool {
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Ok(mut guard) = models.0.lock() {
+        if guard.is_empty() {
+            *guard = spawn_models(&app_dir);
+        }
+    }
+    let mut backend_running = false;
+    if let Ok(mut guard) = backend.0.lock() {
+        if guard.is_none() {
+            *guard = spawn_backend(&app_dir);
+        }
+        backend_running = guard.is_some();
+    }
+    backend_running || backend_listening()
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -541,7 +568,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![prepare_for_update])
+        .invoke_handler(tauri::generate_handler![
+            prepare_for_update,
+            resume_services_after_update_failure
+        ])
         .setup(move |app| {
             let app_dir = std::env::current_exe()
                 .ok()

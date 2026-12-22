@@ -38,6 +38,10 @@ pub struct CreateMistakeRequest {
     pub tags: Option<String>,
     pub plan_id: Option<String>,
     pub weak_point_name: Option<String>,
+    /// 初始状态：缺省 `open`，否则必须是 open / resolved / ignored。
+    pub status: Option<String>,
+    /// 创建时间（CSV 导入等场景保留原始日期）：缺省为当前时间。
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +88,7 @@ fn mistake_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 fn fetch_mistake(db: &Db, user_id: &str, id: &str) -> Result<Option<Value>, AppError> {
-    db.with(|conn| {
+    db.with_read_conn(|conn| {
         conn.query_row(
             &format!("{MISTAKE_SELECT} WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL"),
             params![id, user_id],
@@ -92,6 +96,7 @@ fn fetch_mistake(db: &Db, user_id: &str, id: &str) -> Result<Option<Value>, AppE
         )
         .optional()
     })
+    .map_err(AppError::internal)
 }
 
 fn clean_optional(value: &Option<String>) -> Option<String> {
@@ -116,12 +121,34 @@ async fn create_mistake(
         return Err(AppError::bad_request("题目内容不能为空"));
     }
 
-    let id = db::new_id();
+    let status = match request.status.as_deref().map(str::trim) {
+        None | Some("") => "open".to_string(),
+        Some(value) if MISTAKE_STATUSES.contains(&value) => value.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "status 必须是 open / resolved / ignored 之一",
+            ))
+        }
+    };
     let now = db::now_iso();
+    let created_at = match request
+        .created_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => {
+            let date = db::normalize_date(raw)?;
+            format!("{date}T12:00:00.000+08:00")
+        }
+        None => now.clone(),
+    };
+
+    let id = db::new_id();
     state.db.with(|conn| {
         conn.execute(
             "INSERT INTO mistake_records (id, user_id, plan_id, weak_point_name, title, content, answer, analysis, tags, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 user_id,
@@ -132,6 +159,8 @@ async fn create_mistake(
                 clean_optional(&request.answer),
                 clean_optional(&request.analysis),
                 clean_optional(&request.tags),
+                status,
+                created_at,
                 now
             ],
         )
@@ -150,18 +179,21 @@ async fn list_mistakes(
     let keyword = query.keyword.map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
     let plan_id = query.plan_id.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
 
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(&format!(
-            "{MISTAKE_SELECT} WHERE user_id = ?1 AND deleted_at IS NULL
+    let items = state
+        .db
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{MISTAKE_SELECT} WHERE user_id = ?1 AND deleted_at IS NULL
              AND (?2 = 'all' OR status = ?2)
              AND (?3 IS NULL OR plan_id = ?3)
              ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'resolved' THEN 1 ELSE 2 END, created_at DESC"
-        ))?;
-        let rows = stmt
-            .query_map(params![user_id, status, plan_id], mistake_row_to_json)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+            ))?;
+            let rows = stmt
+                .query_map(params![user_id, status, plan_id], mistake_row_to_json)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
 
     let items: Vec<Value> = match keyword {
         Some(kw) => items
@@ -288,6 +320,8 @@ mod tests {
             tags: Some("高数,极限".to_string()),
             plan_id: None,
             weak_point_name: Some("极限计算".to_string()),
+            status: None,
+            created_at: None,
         }
     }
 
@@ -374,5 +408,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(gone, AppError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn create_accepts_status_and_created_at_for_csv_roundtrip() {
+        let state = test_state();
+        let auth = test_auth_user();
+
+        let mut req = request("CSV 错题", "题干内容");
+        req.status = Some("resolved".to_string());
+        req.created_at = Some("2026-01-15".to_string());
+        let Json(created) = create_mistake(auth.clone(), State(state.clone()), Json(req))
+            .await
+            .expect("create with status and createdAt");
+        assert_eq!(created["status"], "resolved");
+        assert_eq!(created["createdAt"], "2026-01-15T12:00:00.000+08:00");
+        assert_ne!(created["updatedAt"], created["createdAt"], "updatedAt 应为当前时间");
+
+        let mut bad_status = request("错题", "题干");
+        bad_status.status = Some("done".to_string());
+        let err = create_mistake(auth.clone(), State(state.clone()), Json(bad_status))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let mut bad_date = request("错题", "题干");
+        bad_date.created_at = Some("not-a-date".to_string());
+        let err = create_mistake(auth.clone(), State(state.clone()), Json(bad_date))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
     }
 }

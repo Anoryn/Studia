@@ -119,16 +119,19 @@ async fn list_plans(
     Query(query): Query<PlanListQuery>,
 ) -> Result<Json<Value>, AppError> {
     let status = query.status.unwrap_or_else(|| "all".to_string());
-    let plans = state.db.with(|conn| {
-        let sql = format!(
-            "{PLAN_SELECT} WHERE p.user_id = ?1 AND p.deleted_at IS NULL AND (?2 = 'all' OR p.status = ?2) ORDER BY p.created_at DESC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![user_id, status], plan_row_to_json)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+    let plans = state
+        .db
+        .with_read_conn(|conn| {
+            let sql = format!(
+                "{PLAN_SELECT} WHERE p.user_id = ?1 AND p.deleted_at IS NULL AND (?2 = 'all' OR p.status = ?2) ORDER BY p.created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![user_id, status], plan_row_to_json)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
 
     Ok(Json(json!({ "items": plans })))
 }
@@ -178,7 +181,8 @@ async fn get_plan(
 ) -> Result<Json<Value>, AppError> {
     let plan = state
         .db
-        .with(|conn| fetch_plan(conn, &user_id, &id))?
+        .with_read_conn(|conn| fetch_plan(conn, &user_id, &id))
+        .map_err(AppError::internal)?
         .ok_or_else(|| AppError::not_found("计划不存在"))?;
     Ok(Json(plan))
 }
@@ -408,19 +412,22 @@ async fn list_tasks(
     };
     let completed = query.completed.map(|value| if value { 1_i64 } else { 0_i64 });
 
-    let tasks = state.db.with(|conn| {
-        let mut stmt = conn.prepare(&format!(
-            "{TASK_SELECT} WHERE user_id = ?1 AND deleted_at IS NULL
+    let tasks = state
+        .db
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{TASK_SELECT} WHERE user_id = ?1 AND deleted_at IS NULL
              AND (?2 IS NULL OR plan_id = ?2)
              AND (?3 IS NULL OR task_date = ?3)
              AND (?4 IS NULL OR completed = ?4)
              ORDER BY sort_order ASC, created_at DESC"
-        ))?;
-        let rows = stmt
-            .query_map(params![user_id, query.plan_id, task_date, completed], task_row_to_json)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+            ))?;
+            let rows = stmt
+                .query_map(params![user_id, query.plan_id, task_date, completed], task_row_to_json)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
 
     Ok(Json(json!({ "items": tasks })))
 }
@@ -551,6 +558,8 @@ pub struct SupplementCheckinRequest {
 pub struct CheckinHistoryQuery {
     pub start_date: Option<String>,
     pub end_date: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 fn get_owned_plan_basic(conn: &Connection, user_id: &str, plan_id: &str) -> rusqlite::Result<Option<(String, String, String)>> {
@@ -576,37 +585,40 @@ async fn today_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, AppError> {
     let today = db::today_str();
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.name, p.daily_tasks, c.id, c.status, c.study_duration, c.weak_points, c.remark
+    let items = state
+        .db
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.name, p.daily_tasks, c.id, c.status, c.study_duration, c.weak_points, c.remark
              FROM study_plans p
              LEFT JOIN checkin_records c ON c.plan_id = p.id AND c.user_id = p.user_id AND c.date = ?1 AND c.deleted_at IS NULL
              WHERE p.user_id = ?2 AND p.status = 'in_progress' AND p.deleted_at IS NULL AND p.start_date <= ?1 AND p.end_date >= ?1
              ORDER BY p.created_at DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![today, user_id], |row| {
-                let checkin_id: Option<String> = row.get(3)?;
-                let status: Option<String> = row.get(4)?;
-                let duration: Option<i64> = row.get(5)?;
-                let weak_points: Option<String> = row.get(6)?;
-                let remark: Option<String> = row.get(7)?;
-                Ok(json!({
-                    "planId": row.get::<_, String>(0)?,
-                    "planName": row.get::<_, String>(1)?,
-                    "dailyTasks": row.get::<_, String>(2)?,
-                    "checkedIn": checkin_id.is_some(),
-                    "checkinId": checkin_id,
-                    "status": status,
-                    "studyDuration": duration.unwrap_or(0),
-                    "weakPoints": weak_points,
-                    "remark": remark,
-                    "date": today,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+            )?;
+            let rows = stmt
+                .query_map(params![today, user_id], |row| {
+                    let checkin_id: Option<String> = row.get(3)?;
+                    let status: Option<String> = row.get(4)?;
+                    let duration: Option<i64> = row.get(5)?;
+                    let weak_points: Option<String> = row.get(6)?;
+                    let remark: Option<String> = row.get(7)?;
+                    Ok(json!({
+                        "planId": row.get::<_, String>(0)?,
+                        "planName": row.get::<_, String>(1)?,
+                        "dailyTasks": row.get::<_, String>(2)?,
+                        "checkedIn": checkin_id.is_some(),
+                        "checkinId": checkin_id,
+                        "status": status,
+                        "studyDuration": duration.unwrap_or(0),
+                        "weakPoints": weak_points,
+                        "remark": remark,
+                        "date": today,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
     Ok(Json(json!({ "date": today, "items": items })))
 }
 
@@ -792,36 +804,52 @@ async fn checkin_history(
         }
     }
 
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.plan_id, p.name, c.status, c.study_duration, c.weak_points, c.remark, c.date, c.is_supplement, c.created_at
-             FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
-             WHERE c.user_id = ?1 AND c.deleted_at IS NULL
-               AND (?2 IS NULL OR c.date >= ?2)
-               AND (?3 IS NULL OR c.date <= ?3)
-             ORDER BY c.date DESC, c.created_at DESC
-             LIMIT 200",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, start, end], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "planId": row.get::<_, String>(1)?,
-                    "planName": row.get::<_, String>(2)?,
-                    "status": row.get::<_, String>(3)?,
-                    "studyDuration": row.get::<_, i64>(4)?,
-                    "weakPoints": row.get::<_, Option<String>>(5)?,
-                    "remark": row.get::<_, Option<String>>(6)?,
-                    "date": row.get::<_, String>(7)?,
-                    "isSupplement": row.get::<_, i64>(8)? != 0,
-                    "createdAt": row.get::<_, String>(9)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = query.offset.unwrap_or(0).max(0);
 
-    Ok(Json(json!({ "items": items })))
+    let (items, total) = state
+        .db
+        .with_read_conn(|conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
+                 WHERE c.user_id = ?1 AND c.deleted_at IS NULL
+                   AND (?2 IS NULL OR c.date >= ?2)
+                   AND (?3 IS NULL OR c.date <= ?3)",
+                params![user_id, start, end],
+                |row| row.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.plan_id, p.name, c.status, c.study_duration, c.weak_points, c.remark, c.date, c.is_supplement, c.created_at
+                 FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
+                 WHERE c.user_id = ?1 AND c.deleted_at IS NULL
+                   AND (?2 IS NULL OR c.date >= ?2)
+                   AND (?3 IS NULL OR c.date <= ?3)
+                 ORDER BY c.date DESC, c.created_at DESC
+                 LIMIT ?4 OFFSET ?5",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id, start, end, limit, offset], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, String>(0)?,
+                        "planId": row.get::<_, String>(1)?,
+                        "planName": row.get::<_, String>(2)?,
+                        "status": row.get::<_, String>(3)?,
+                        "studyDuration": row.get::<_, i64>(4)?,
+                        "weakPoints": row.get::<_, Option<String>>(5)?,
+                        "remark": row.get::<_, Option<String>>(6)?,
+                        "date": row.get::<_, String>(7)?,
+                        "isSupplement": row.get::<_, i64>(8)? != 0,
+                        "createdAt": row.get::<_, String>(9)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rows, total))
+        })
+        .map_err(AppError::internal)?;
+
+    let has_more = offset + (items.len() as i64) < total;
+    Ok(Json(json!({ "items": items, "total": total, "hasMore": has_more })))
 }
 
 // ---------------------------------------------------------------------------
@@ -833,38 +861,41 @@ async fn dashboard(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, AppError> {
     let today = db::today_str();
-    let summary = state.db.with(|conn| {
-        let current_plans: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM study_plans WHERE user_id = ?1 AND status = 'in_progress' AND deleted_at IS NULL AND start_date <= ?2 AND end_date >= ?2",
-            params![user_id, today],
-            |row| row.get(0),
-        )?;
-        let overdue_tasks: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM study_plans WHERE user_id = ?1 AND status = 'in_progress' AND deleted_at IS NULL AND end_date < ?2",
-            params![user_id, today],
-            |row| row.get(0),
-        )?;
-        let completed_today: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
-             WHERE c.user_id = ?1 AND c.date = ?2 AND c.status = 'completed' AND c.deleted_at IS NULL AND p.deleted_at IS NULL",
-            params![user_id, today],
-            |row| row.get(0),
-        )?;
-        let checked_in_today: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT c.plan_id) FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
-             WHERE c.user_id = ?1 AND c.date = ?2 AND c.deleted_at IS NULL AND p.deleted_at IS NULL
-               AND p.status = 'in_progress' AND p.start_date <= ?2 AND p.end_date >= ?2",
-            params![user_id, today],
-            |row| row.get(0),
-        )?;
-        let todo_today = (current_plans - checked_in_today).max(0);
-        Ok(json!({
-            "todoToday": todo_today,
-            "completedToday": completed_today,
-            "overdueTasks": overdue_tasks,
-            "warningCount": overdue_tasks + todo_today,
-        }))
-    })?;
+    let summary = state
+        .db
+        .with_read_conn(|conn| {
+            let current_plans: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM study_plans WHERE user_id = ?1 AND status = 'in_progress' AND deleted_at IS NULL AND start_date <= ?2 AND end_date >= ?2",
+                params![user_id, today],
+                |row| row.get(0),
+            )?;
+            let overdue_tasks: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM study_plans WHERE user_id = ?1 AND status = 'in_progress' AND deleted_at IS NULL AND end_date < ?2",
+                params![user_id, today],
+                |row| row.get(0),
+            )?;
+            let completed_today: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
+                 WHERE c.user_id = ?1 AND c.date = ?2 AND c.status = 'completed' AND c.deleted_at IS NULL AND p.deleted_at IS NULL",
+                params![user_id, today],
+                |row| row.get(0),
+            )?;
+            let checked_in_today: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT c.plan_id) FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
+                 WHERE c.user_id = ?1 AND c.date = ?2 AND c.deleted_at IS NULL AND p.deleted_at IS NULL
+                   AND p.status = 'in_progress' AND p.start_date <= ?2 AND p.end_date >= ?2",
+                params![user_id, today],
+                |row| row.get(0),
+            )?;
+            let todo_today = (current_plans - checked_in_today).max(0);
+            Ok(json!({
+                "todoToday": todo_today,
+                "completedToday": completed_today,
+                "overdueTasks": overdue_tasks,
+                "warningCount": overdue_tasks + todo_today,
+            }))
+        })
+        .map_err(AppError::internal)?;
     Ok(Json(summary))
 }
 
@@ -874,48 +905,51 @@ async fn progress(
     Path(plan_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     let today = db::today_str();
-    let result = state.db.with(|conn| {
-        let Some((plan_name, start_date, end_date)) = get_owned_plan_basic(conn, &user_id, &plan_id)? else {
-            return Ok(None);
-        };
-        let total_days = db::diff_days_inclusive(&start_date, &end_date).max(1);
-        let elapsed_days = db::diff_days_inclusive(&start_date, &today).clamp(0, total_days);
-        let theoretical = (elapsed_days as f64 / total_days as f64 * 100.0).min(100.0);
+    let result = state
+        .db
+        .with_read_conn(|conn| {
+            let Some((plan_name, start_date, end_date)) = get_owned_plan_basic(conn, &user_id, &plan_id)? else {
+                return Ok(None);
+            };
+            let total_days = db::diff_days_inclusive(&start_date, &end_date).max(1);
+            let elapsed_days = db::diff_days_inclusive(&start_date, &today).clamp(0, total_days);
+            let theoretical = (elapsed_days as f64 / total_days as f64 * 100.0).min(100.0);
 
-        let mut stmt = conn.prepare(
-            "SELECT date, status, study_duration FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2 AND deleted_at IS NULL",
-        )?;
-        let mut map = std::collections::HashMap::<String, (String, i64)>::new();
-        let rows = stmt.query_map(params![user_id, plan_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-        })?;
-        for row in rows {
-            let (date, status, duration) = row?;
-            map.insert(date, (status, duration));
-        }
-        let completed = map.values().filter(|(status, _)| status == "completed").count();
-        let actual = (completed as f64 / total_days as f64 * 100.0).min(100.0);
-        let daily_data: Vec<Value> = each_date(&start_date, &end_date)
-            .into_iter()
-            .map(|date| {
-                let entry = map.get(&date);
-                json!({
-                    "date": date,
-                    "completed": entry.map(|(status, _)| status == "completed").unwrap_or(false),
-                    "studyDuration": entry.map(|(_, duration)| *duration).unwrap_or(0),
+            let mut stmt = conn.prepare(
+                "SELECT date, status, study_duration FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2 AND deleted_at IS NULL",
+            )?;
+            let mut map = std::collections::HashMap::<String, (String, i64)>::new();
+            let rows = stmt.query_map(params![user_id, plan_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })?;
+            for row in rows {
+                let (date, status, duration) = row?;
+                map.insert(date, (status, duration));
+            }
+            let completed = map.values().filter(|(status, _)| status == "completed").count();
+            let actual = (completed as f64 / total_days as f64 * 100.0).min(100.0);
+            let daily_data: Vec<Value> = each_date(&start_date, &end_date)
+                .into_iter()
+                .map(|date| {
+                    let entry = map.get(&date);
+                    json!({
+                        "date": date,
+                        "completed": entry.map(|(status, _)| status == "completed").unwrap_or(false),
+                        "studyDuration": entry.map(|(_, duration)| *duration).unwrap_or(0),
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        Ok(Some(json!({
-            "planName": plan_name,
-            "theoreticalProgress": round1(theoretical),
-            "actualProgress": round1(actual),
-            "totalDays": total_days,
-            "completedDays": completed,
-            "dailyData": daily_data,
-        })))
-    })?;
+            Ok(Some(json!({
+                "planName": plan_name,
+                "theoreticalProgress": round1(theoretical),
+                "actualProgress": round1(actual),
+                "totalDays": total_days,
+                "completedDays": completed,
+                "dailyData": daily_data,
+            })))
+        })
+        .map_err(AppError::internal)?;
 
     let value = result.ok_or_else(|| AppError::not_found("计划不存在"))?;
     Ok(Json(value))
@@ -929,25 +963,28 @@ async fn weak_points(
     AuthUser { id: user_id, .. }: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, AppError> {
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, category, frequency, level, status FROM weak_points
+    let items = state
+        .db
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, category, frequency, level, status FROM weak_points
              WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY frequency DESC, name ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "name": row.get::<_, String>(1)?,
-                    "category": row.get::<_, String>(2)?,
-                    "frequency": row.get::<_, i64>(3)?,
-                    "level": row.get::<_, i64>(4)?,
-                    "status": row.get::<_, String>(5)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, String>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "category": row.get::<_, String>(2)?,
+                        "frequency": row.get::<_, i64>(3)?,
+                        "level": row.get::<_, i64>(4)?,
+                        "status": row.get::<_, String>(5)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -970,8 +1007,10 @@ async fn data_overview(
         .format("%Y-%m-%d")
         .to_string();
 
-    let overview = state.db.with(|conn| {
-        // 近 N 天打卡聚合
+    let overview = state
+        .db
+        .with_read_conn(|conn| {
+            // 近 N 天打卡聚合
         let mut map = std::collections::HashMap::<String, (i64, bool)>::new();
         {
             let mut stmt = conn.prepare(
@@ -1043,19 +1082,20 @@ async fn data_overview(
             |row| row.get(0),
         )?;
 
-        Ok(json!({
-            "days": days,
-            "daily": daily,
-            "streak": streak,
-            "totals": {
-                "totalMinutes": total_minutes,
-                "totalCheckins": total_checkins,
-                "completedCheckins": completed_checkins,
-                "openMistakes": open_mistakes,
-                "pendingReviews": pending_reviews,
-            }
-        }))
-    })?;
+            Ok(json!({
+                "days": days,
+                "daily": daily,
+                "streak": streak,
+                "totals": {
+                    "totalMinutes": total_minutes,
+                    "totalCheckins": total_checkins,
+                    "completedCheckins": completed_checkins,
+                    "openMistakes": open_mistakes,
+                    "pendingReviews": pending_reviews,
+                }
+            }))
+        })
+        .map_err(AppError::internal)?;
 
     Ok(Json(overview))
 }
@@ -1108,28 +1148,31 @@ async fn overdue(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, AppError> {
     let today = db::today_str();
-    let items = state.db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.name, p.end_date,
+    let items = state
+        .db
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.name, p.end_date,
                     (SELECT MAX(c.date) FROM checkin_records c WHERE c.plan_id = p.id AND c.user_id = p.user_id AND c.deleted_at IS NULL)
              FROM study_plans p
              WHERE p.user_id = ?1 AND p.status = 'in_progress' AND p.deleted_at IS NULL AND p.end_date < ?2
              ORDER BY p.end_date ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, today], |row| {
-                let end_date: String = row.get(2)?;
-                Ok(json!({
-                    "planId": row.get::<_, String>(0)?,
-                    "planName": row.get::<_, String>(1)?,
-                    "endDate": end_date,
-                    "lastCheckinDate": row.get::<_, Option<String>>(3)?,
-                    "overdueDays": db::diff_days(&end_date, &today).max(0),
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+            )?;
+            let rows = stmt
+                .query_map(params![user_id, today], |row| {
+                    let end_date: String = row.get(2)?;
+                    Ok(json!({
+                        "planId": row.get::<_, String>(0)?,
+                        "planName": row.get::<_, String>(1)?,
+                        "endDate": end_date,
+                        "lastCheckinDate": row.get::<_, Option<String>>(3)?,
+                        "overdueDays": db::diff_days(&end_date, &today).max(0),
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(AppError::internal)?;
     Ok(Json(json!({ "items": items })))
 }
 

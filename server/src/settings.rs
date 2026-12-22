@@ -33,7 +33,8 @@ pub fn embed_fingerprint(cfg: &ServiceConfig) -> String {
     )
 }
 
-/// 把当前嵌入配置指纹写入 `app_settings`（摄入成功 / 重建索引后调用）。
+/// 把当前嵌入配置指纹写入 `app_settings`（全量重建索引成功后调用）。
+/// 单文档摄入不再调用它：每份文档的模型指纹记录在 `documents.embed_model`。
 pub fn mark_embed_fingerprint(state: &AppState) {
     let fingerprint = embed_fingerprint(&state.configs.snapshot().embed);
     let result = state.db.with(|conn| {
@@ -130,15 +131,36 @@ fn chunk_count(db: &Db) -> i64 {
         .unwrap_or(0)
 }
 
-/// 当前嵌入配置与生成现有向量时的配置不一致，且知识库里确实有切片 → 需要重建索引。
+/// 是否存在用旧嵌入模型（或未记录模型指纹的老数据）生成的文档 → 需要重建索引。
+///
+/// 按文档判定：
+/// - 任一文档的 `embed_model` 非空且与当前指纹不同 → 过期；
+/// - 任一文档 `embed_model` 为空，且全局已记录过指纹并与当前不同 → 过期；
+/// - 没有任何文档 / 没有分片，或既无单文档指纹也无全局指纹 → 不过期。
 fn embed_is_stale(state: &AppState, current: &ServiceConfig) -> bool {
-    if chunk_count(&state.db) == 0 {
+    let current_fingerprint = embed_fingerprint(current);
+    let Ok(summary) = state
+        .store
+        .embed_fingerprint_summary(&current_fingerprint)
+    else {
+        // 读库失败时保持与旧实现一致：不误报过期。
+        return false;
+    };
+    if summary.total_documents == 0 || chunk_count(&state.db) == 0 {
         return false;
     }
-    match load_setting(&state.db, SETTINGS_KEY_KB_FINGERPRINT) {
-        Some(stored) => stored != embed_fingerprint(current),
-        None => false,
+    if summary.mismatched_documents > 0 {
+        return true;
     }
+    if summary.missing_documents > 0 {
+        if let Some(stored) = load_setting(&state.db, SETTINGS_KEY_KB_FINGERPRINT) {
+            let stored = stored.trim();
+            if !stored.is_empty() && stored != current_fingerprint {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3001";
@@ -643,5 +665,77 @@ mod stale_tests {
         let mut changed = current.clone();
         changed.model = "another-embed-model".to_string();
         assert!(embed_is_stale(&state, &changed));
+    }
+
+    #[tokio::test]
+    async fn per_document_embed_fingerprint_detects_partial_old_documents() {
+        use crate::store::DEFAULT_COLLECTION_ID;
+
+        let state = test_state();
+        let model_a = state.configs.snapshot().embed.clone();
+        let mut model_b = model_a.clone();
+        model_b.model = "another-embed-model".to_string();
+        let fp_a = embed_fingerprint(&model_a);
+        let fp_b = embed_fingerprint(&model_b);
+
+        let vector = vec![0.0_f32; EMBEDDING_DIM];
+        let records: Vec<ChunkRecord> = ["a-1", "b-1"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| ChunkRecord {
+                id: (*id).to_string(),
+                text: format!("正文 {id}"),
+                vector: vector.clone(),
+                source: format!("doc{index}.md"),
+                chunk_path: String::new(),
+                collection_id: DEFAULT_COLLECTION_ID.to_string(),
+            })
+            .collect();
+        state.store.append(&records).await.unwrap();
+        state
+            .store
+            .set_document_embed_model("doc0.md", DEFAULT_COLLECTION_ID, &fp_a)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_document_embed_model("doc1.md", DEFAULT_COLLECTION_ID, &fp_a)
+            .await
+            .unwrap();
+        mark_embed_fingerprint(&state);
+        assert!(!embed_is_stale(&state, &model_a));
+
+        // 换成模型 B 后只有一份文档改用 B：另一份仍是 A → 必须仍判定过期。
+        let mut config_b = state.configs.snapshot();
+        config_b.embed = model_b.clone();
+        state.configs.replace(config_b);
+        state
+            .store
+            .set_document_embed_model("doc0.md", DEFAULT_COLLECTION_ID, &fp_b)
+            .await
+            .unwrap();
+        assert!(
+            embed_is_stale(&state, &model_b),
+            "只更新一份文档时，旧模型生成的文档仍应触发 stale"
+        );
+
+        // 全量重建：所有分片向量用 B 重写，文档指纹统一为 B，再记录全局指纹 → 不再过期。
+        let replaced = state
+            .store
+            .replace_vectors_for_chunks(
+                &[
+                    ("a-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), vector.clone()),
+                    ("b-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), vector),
+                ],
+                &fp_b,
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced, 2);
+        mark_embed_fingerprint(&state);
+        assert!(
+            !embed_is_stale(&state, &model_b),
+            "全量重建后不应再提示过期"
+        );
     }
 }

@@ -60,7 +60,18 @@ pub struct SourceSummary {
     pub chunk_count: usize,
 }
 
-/// 按 `collection_id` 聚合的集合摘要。`source_count` 是不同 `source` 的数量（"几个文档"）。
+/// 每份文档的嵌入指纹分布：用于按文档判断「是否需要重建向量索引」。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedFingerprintSummary {
+    /// documents 表内文档总数。
+    pub total_documents: usize,
+    /// embed_model 非空且与当前指纹不一致的文档数。
+    pub mismatched_documents: usize,
+    /// embed_model 为空的文档数（老数据未记录单文档指纹）。
+    pub missing_documents: usize,
+}
+
+/// 按 collection_id 聚合的集合摘要。`source_count` 是不同 `source` 的数量（"几个文档"）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionSummary {
     pub id: String,
@@ -247,7 +258,52 @@ impl ChunkStore {
         Ok(updated)
     }
 
+    /// 记录某份文档写入向量时使用的嵌入模型指纹（单文档摄入成功后调用）。
+    pub async fn set_document_embed_model(
+        &self,
+        source: &str,
+        collection_id: &str,
+        fingerprint: &str,
+    ) -> Result<usize> {
+        let updated = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE documents SET embed_model = ?1 WHERE source = ?2 AND collection_id = ?3",
+                params![fingerprint, source, collection_id],
+            )
+        })?;
+        Ok(updated)
+    }
+
+    /// 统计文档级嵌入指纹：总数 / 与当前指纹不一致数 / 未记录数。
+    pub fn embed_fingerprint_summary(
+        &self,
+        current_fingerprint: &str,
+    ) -> Result<EmbedFingerprintSummary> {
+        let (total, mismatched, missing) = self.db.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN embed_model IS NOT NULL AND embed_model <> ?1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN embed_model IS NULL THEN 1 ELSE 0 END), 0)
+                 FROM documents",
+                params![current_fingerprint],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+        })?;
+        Ok(EmbedFingerprintSummary {
+            total_documents: total.max(0) as usize,
+            mismatched_documents: mismatched.max(0) as usize,
+            missing_documents: missing.max(0) as usize,
+        })
+    }
+
     /// 全部切片（重建向量索引用）：(chunk_id, collection_id, 正文)。
+    #[allow(dead_code)]
     pub fn all_chunk_texts(&self) -> Result<Vec<(String, String, String)>> {
         let rows = self.db.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -265,7 +321,34 @@ impl ChunkStore {
         Ok(rows)
     }
 
-    /// 用新模型重算的向量整体替换 `chunk_vectors`（单事务，失败回滚保留旧向量）。
+    /// 分页读取切片正文（重建向量索引用，避免一次把全库正文读进内存）：
+    /// 返回 `(rowid, chunk_id, collection_id, 正文)`，按 chunks.rowid 升序，`after_rowid` 为上一页最后一行。
+    pub fn chunk_texts_page(
+        &self,
+        after_rowid: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String)>> {
+        let rows = self.db.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.rowid, c.id, d.collection_id, c.text FROM chunks c \
+                 JOIN documents d ON d.id = c.document_id \
+                 WHERE c.rowid > ?1 ORDER BY c.rowid ASC LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![after_rowid, limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(rows)
+    }
+
+    /// 用新模型重算的向量整体替换 `chunk_vectors`（单事务，失败回滚保留旧向量）。旧接口保留兼容测试。
+    #[allow(dead_code)]
     pub async fn replace_all_vectors(&self, vectors: &[(String, String, Vec<f32>)]) -> Result<usize> {
         for (chunk_id, _, vector) in vectors {
             ensure!(
@@ -302,6 +385,62 @@ impl ChunkStore {
 
         self.bump_version();
         Ok(vectors.len())
+    }
+
+    /// 重建索引专用：在单个事务内按 chunk 逐个替换向量（不全局清空 `chunk_vectors`），
+    /// 仅写入当前仍存在于 `chunks` 表的 chunk；重建期间新摄入文档的向量因此得以保留。
+    /// 成功后同时把所有文档标记为当前 `fingerprint`（仅在用当前配置完成全量重建时调用）。
+    /// 返回实际写入的向量条数。
+    pub async fn replace_vectors_for_chunks(
+        &self,
+        vectors: &[(String, String, Vec<f32>)],
+        fingerprint: &str,
+    ) -> Result<usize> {
+        for (chunk_id, _, vector) in vectors {
+            ensure!(
+                vector.len() == EMBEDDING_DIM,
+                "chunk `{chunk_id}` has embedding dimension {} instead of {}",
+                vector.len(),
+                EMBEDDING_DIM
+            );
+        }
+        let bytes: Vec<&[u8]> = vectors
+            .iter()
+            .map(|(_, _, vector)| bytemuck::cast_slice(vector.as_slice()))
+            .collect();
+        let now = crate::db::now_iso();
+
+        let written = self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut written = 0usize;
+            {
+                let mut exists = tx.prepare("SELECT 1 FROM chunks WHERE id = ?1 LIMIT 1")?;
+                let mut delete = tx.prepare("DELETE FROM chunk_vectors WHERE chunk_id = ?1")?;
+                let mut insert = tx.prepare(
+                    "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
+                )?;
+                for ((chunk_id, collection_id, _), vector_bytes) in
+                    vectors.iter().zip(bytes.iter())
+                {
+                    if !exists.exists(params![chunk_id])? {
+                        // 重建计算期间该文档已被删除 / 覆盖：跳过，不写孤儿向量。
+                        continue;
+                    }
+                    delete.execute(params![chunk_id])?;
+                    insert.execute(params![chunk_id, collection_id, *vector_bytes])?;
+                    written += 1;
+                }
+                tx.execute(
+                    "UPDATE documents SET indexed_at = ?1, embedding_dim = ?2, embed_model = ?3",
+                    params![now, EMBEDDING_DIM as i64, fingerprint],
+                )?;
+            }
+            tx.commit()?;
+            Ok(written)
+        })?;
+
+        self.bump_version();
+        Ok(written)
     }
 
     /// 向量检索：sqlite-vec `vec0` KNN（L2），返回按距离升序的 chunk 与对应距离。
