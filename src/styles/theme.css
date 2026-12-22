@@ -1747,6 +1747,14 @@ body::before {
   max-height: 160px;
   padding: 8px 0;
 }
+/* textarea 为 unstyled 且嵌在卡片内，聚焦反馈统一交给外层 .ls-composer:focus-within。
+   抵消全局 .mantine-Textarea-input:focus 的描边+光环，避免出现「框中框」。 */
+.ls-composer textarea:focus,
+.ls-composer textarea:focus-within {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
 .ls-composer textarea::placeholder {
   color: var(--ink-3);
 }
