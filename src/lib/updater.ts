@@ -104,7 +104,24 @@ export async function installPendingUpdate(
     percent: 100,
   });
 
-  await update.install();
+  try {
+    await update.install();
+  } catch (error) {
+    // 安装前已停掉后端与模型进程：安装失败时必须尝试恢复本地服务，否则界面会一直连不上后端。
+    let resumed = false;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      resumed = Boolean(await invoke<boolean>("resume_services_after_update_failure"));
+    } catch {
+      // 旧版壳没有恢复命令时只能提示手动重启。
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      resumed
+        ? `安装更新失败：${detail}（已恢复本地服务）`
+        : `安装更新失败：${detail}（请手动重启应用）`,
+    );
+  }
 
   pendingUpdate = null;
   onProgress({

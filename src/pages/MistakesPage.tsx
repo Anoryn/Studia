@@ -45,6 +45,26 @@ const STATUS_META: Record<MistakeStatus, { label: string; tone: "open" | "resolv
   ignored: { label: "已忽略", tone: "ignored" },
 };
 
+const STATUS_BY_LABEL: Record<string, MistakeStatus> = {
+  "待解决": "open",
+  "待处理": "open",
+  open: "open",
+  "已掌握": "resolved",
+  "已完成": "resolved",
+  resolved: "resolved",
+  "已忽略": "ignored",
+  ignored: "ignored",
+};
+
+/** 收录日期导出为可无损回读的 YYYY-MM-DD（本地时区）。 */
+function toCsvDate(value: string | null | undefined): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 const STATUS_DOT: Record<MistakeStatus, string> = {
   open: "var(--warn)",
   resolved: "var(--ok)",
@@ -296,7 +316,7 @@ export default function MistakesPage() {
       STATUS_META[item.status]?.label ?? item.status,
       item.weakPointName ?? "",
       item.tags ?? "",
-      formatListDate(item.createdAt),
+      toCsvDate(item.createdAt),
     ]);
     const csv =
       "\uFEFF" +
@@ -339,29 +359,66 @@ export default function MistakesPage() {
       const analysisIdx = col("解析");
       const tagsIdx = col("标签");
       const weakIdx = col("薄弱点");
+      const statusIdx = col("状态");
+      const createdIdx = col("收录日期");
       const pick = (row: string[], idx: number) => (idx >= 0 && row[idx] !== undefined ? row[idx].trim() : "");
+      // 重复检测：与当前账号全部错题按「标题 + 题目内容」比对，重复项跳过，避免反复导入堆重复。
+      let knownItems: MistakeItem[] = items;
+      try {
+        knownItems = await listMistakes({ status: "all" });
+      } catch {
+        // 读取全部失败时退回当前列表，仍可过滤已加载的重复项。
+      }
+      const seen = new Set(
+        knownItems.map((item) => `${item.title.trim()}\u0000${item.content.trim()}`),
+      );
       let created = 0;
+      let skipped = 0;
       let failed = 0;
       for (const row of rows.slice(1)) {
-        const title = pick(row, titleIdx);
-        const content = pick(row, contentIdx);
-        if (!title && !content) continue;
+        const rawTitle = pick(row, titleIdx);
+        const rawContent = pick(row, contentIdx);
+        if (!rawTitle && !rawContent) continue;
+        const title = rawTitle || rawContent.slice(0, 24);
+        const content = rawContent || rawTitle;
+        const dedupeKey = `${title.trim()}\u0000${content.trim()}`;
+        if (seen.has(dedupeKey)) {
+          skipped += 1;
+          continue;
+        }
+        // 状态列：接受导出时的中文标签或原始英文状态；未识别的值回退为默认（待解决）。
+        const statusRaw = pick(row, statusIdx);
+        const status = statusRaw
+          ? STATUS_BY_LABEL[statusRaw] ?? STATUS_BY_LABEL[statusRaw.toLowerCase()]
+          : undefined;
+        // 收录日期列：仅接受 YYYY-MM-DD / ISO 字符串，旧版中文日期不猜测年份，回退为当前时间。
+        const createdRaw = pick(row, createdIdx);
+        const createdAt = /^\d{4}-\d{2}-\d{2}/.test(createdRaw)
+          ? createdRaw.slice(0, 10)
+          : undefined;
         try {
           await createMistake({
-            title: title || content.slice(0, 24),
-            content: content || title,
+            title,
+            content,
             answer: pick(row, answerIdx) || undefined,
             analysis: pick(row, analysisIdx) || undefined,
             tags: pick(row, tagsIdx) || undefined,
             weakPointName: pick(row, weakIdx) || undefined,
+            ...(status !== undefined ? { status } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
           });
+          seen.add(dedupeKey);
           created += 1;
         } catch {
           failed += 1;
         }
       }
+      const details = [
+        failed > 0 ? `${failed} 道失败` : "",
+        skipped > 0 ? `${skipped} 道重复已跳过` : "",
+      ].filter(Boolean).join("，");
       notifications.show({
-        message: failed > 0 ? `已导入 ${created} 道错题，${failed} 道失败` : `已导入 ${created} 道错题`,
+        message: `已导入 ${created} 道错题${details ? `，${details}` : ""}`,
         color: failed > 0 ? "orange" : "green",
       });
       await load();

@@ -17,7 +17,8 @@ import RetrievalTrace from "./RetrievalTrace";
 
 export interface MessageAIProps {
   message: ChatMessage;
-  onRetry?: () => void;
+  /** 重新生成该条回答（传入本条消息 id）；错误态「重试」同样走这里。 */
+  onRetry?: (messageId?: string) => void;
   onOpen?: (id: string) => void;
   /** 该条 AI 消息对应的用户提问；取不到则不渲染检索调试。 */
   userQuery?: string;
@@ -83,7 +84,7 @@ export default function MessageAI({ message, onRetry, onOpen, userQuery, onColle
               size="compact-xs"
               mt={8}
               leftSection={<IconRefresh size={13} stroke={2} />}
-              onClick={onRetry}
+              onClick={() => onRetry?.(message.id)}
             >
               重试
             </Button>
@@ -147,7 +148,7 @@ export default function MessageAI({ message, onRetry, onOpen, userQuery, onColle
               </button>
             )}
             {onRetry && (
-              <button type="button" className="ls-act" onClick={onRetry}>
+              <button type="button" className="ls-act" onClick={() => onRetry?.(message.id)}>
                 <IconRefresh size={14} stroke={1.8} />
                 重新生成
               </button>

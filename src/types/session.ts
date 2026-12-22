@@ -52,8 +52,24 @@ export function titleFromMessages(messages: ChatMessage[]): string {
 
 /** 旧数据兼容：缺字段归一为 null（全库）。只内存归一，不回写磁盘。 */
 export function normalizeMessage(message: ChatMessage): ChatMessage {
-  if (message.collectionId !== undefined) return message;
-  return { ...message, collectionId: null };
+  let next = message;
+  if (next.collectionId === undefined) {
+    next = { ...next, collectionId: null };
+  }
+  // 上次运行中退出 / 崩溃时遗留的进行中状态：重启后已没有对应流，必须转为已中断，
+  // 否则输入框会被永久禁用，且无法重新生成。
+  if (
+    next.role === "assistant" &&
+    (next.status === "streaming" || next.status === "reconnecting")
+  ) {
+    next = {
+      ...next,
+      status: "error",
+      error: next.error ?? "生成已中断，请重新生成",
+    };
+    if (next.retryCount !== undefined) delete next.retryCount;
+  }
+  return next;
 }
 
 export function normalizeSessions(sessions: Session[]): Session[] {

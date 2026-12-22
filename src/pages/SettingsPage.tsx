@@ -330,6 +330,14 @@ export default function SettingsPage() {
         ...(restoreTarget.name ? { name: restoreTarget.name } : {}),
         ...(restoreTarget.path ? { path: restoreTarget.path } : {}),
       });
+      // 数据库已恢复：清空本机所有账号分区的会话副本并锁定写入，
+      // 避免旧本地记录在刷新后的首次同步中覆盖恢复结果。
+      try {
+        const { resetLocalHistoryForRestore } = await import("../stores/historyStore");
+        await resetLocalHistoryForRestore();
+      } catch {
+        // 本地清理失败不阻塞刷新提示。
+      }
       setRestoreTarget(null);
       notifications.show({
         id: SAVED_NOTIFICATION_ID,

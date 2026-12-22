@@ -215,9 +215,21 @@ export interface ServerSessionRow {
   data: string;
 }
 
+/** 拉取当前账号的全部服务端会话：按游标自动翻页，避免被单页 200 条上限截断。 */
 export async function listServerSessions(): Promise<ServerSessionRow[]> {
-  const data = await request<{ items: ServerSessionRow[] }>("/api/chat/sessions");
-  return data.items;
+  const all: ServerSessionRow[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 200; page += 1) {
+    const query = new URLSearchParams({ limit: "200" });
+    if (cursor !== null) query.set("cursor", cursor);
+    const data = await request<{ items: ServerSessionRow[]; nextCursor?: string | null }>(
+      `/api/chat/sessions?${query.toString()}`,
+    );
+    if (Array.isArray(data.items)) all.push(...data.items);
+    if (!data.nextCursor || !Array.isArray(data.items) || data.items.length === 0) break;
+    cursor = data.nextCursor;
+  }
+  return all;
 }
 
 export function putServerSession(row: {
@@ -396,13 +408,24 @@ export function supplementCheckin(input: {
   });
 }
 
+/** 打卡历史：按 offset 自动翻页，返回区间内全部记录（不再被单页 200 条截断）。 */
 export async function checkinHistory(startDate?: string, endDate?: string): Promise<CheckinItem[]> {
-  const query = new URLSearchParams();
-  if (startDate) query.set("startDate", startDate);
-  if (endDate) query.set("endDate", endDate);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
-  const data = await request<{ items: CheckinItem[] }>(`/api/checkin/history${suffix}`);
-  return data.items;
+  const all: CheckinItem[] = [];
+  const pageSize = 200;
+  for (let offset = 0; offset < 50_000; offset += pageSize) {
+    const query = new URLSearchParams();
+    if (startDate) query.set("startDate", startDate);
+    if (endDate) query.set("endDate", endDate);
+    query.set("limit", String(pageSize));
+    query.set("offset", String(offset));
+    const data = await request<{ items: CheckinItem[]; total?: number; hasMore?: boolean }>(
+      `/api/checkin/history?${query.toString()}`,
+    );
+    if (!Array.isArray(data.items)) break;
+    all.push(...data.items);
+    if (!data.hasMore || data.items.length === 0) break;
+  }
+  return all;
 }
 
 // ---- 学习数据 ----
@@ -466,6 +489,10 @@ export interface MistakeInput {
   tags?: string;
   planId?: string;
   weakPointName?: string;
+  /** 仅 CSV 导入往返使用：保留原状态（默认 open）。 */
+  status?: MistakeStatus;
+  /** 仅 CSV 导入往返使用：收录日期（YYYY-MM-DD 或 ISO 字符串）。 */
+  createdAt?: string;
 }
 
 export async function listMistakes(params: {

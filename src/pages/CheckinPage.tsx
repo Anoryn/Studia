@@ -10,12 +10,13 @@ import {
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { IconAlertCircle, IconCalendarPlus, IconRefresh } from "@tabler/icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import PageShell from "../components/PageShell";
 import { SkeletonCard, SkeletonRows } from "../components/Skeleton";
 import { getSettings } from "../lib/api";
 import { formatListDate } from "../lib/format";
+import { useFocusTimer } from "../stores/focusTimerStore";
 import {
   checkinHistory,
   listPlans,
@@ -63,10 +64,14 @@ export default function CheckinPage() {
   const [showAllHistory, setShowAllHistory] = useState(false);
   // 打卡页默认专注时长：取「设置 → 学习提醒与专注」里的偏好（读取失败回退 60 分钟）。
   const [defaultFocus, setDefaultFocus] = useState(60);
-  // 番茄钟 / 专注计时（秒）；默认时长取上面的 focusMinutes。
-  const [timerTotal, setTimerTotal] = useState(defaultFocus * 60);
-  const [remaining, setRemaining] = useState(defaultFocus * 60);
-  const [timerRunning, setTimerRunning] = useState(false);
+  // 专注计时（秒）：全局 store + 绝对结束时间，切页不丢、休眠/后台节流不产生累计偏差。
+  const timerTotal = useFocusTimer((state) => state.totalSeconds);
+  const remaining = useFocusTimer((state) => state.remaining);
+  const timerRunning = useFocusTimer((state) => state.running);
+  const applyDefaultMinutes = useFocusTimer((state) => state.applyDefaultMinutes);
+  const toggleTimer = useFocusTimer((state) => state.toggle);
+  const resetTimer = useFocusTimer((state) => state.reset);
+  const wasRunningRef = useRef(timerRunning);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -98,8 +103,7 @@ export default function CheckinPage() {
       .then((data) => {
         if (!cancelled && Number.isFinite(data.study.focusMinutes)) {
           setDefaultFocus(data.study.focusMinutes);
-          setTimerTotal(data.study.focusMinutes * 60);
-          setRemaining(data.study.focusMinutes * 60);
+          applyDefaultMinutes(data.study.focusMinutes);
         }
       })
       .catch(() => undefined);
@@ -109,44 +113,18 @@ export default function CheckinPage() {
   }, []);
 
   useEffect(() => {
-    if (!timerRunning) return;
-    const id = setInterval(() => {
-      setRemaining((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => clearInterval(id);
-  }, [timerRunning]);
-
-  useEffect(() => {
-    if (!timerRunning || remaining > 0) return;
-    setTimerRunning(false);
-    const minutes = Math.max(1, Math.round(timerTotal / 60));
-    notifications.show({
-      title: "专注结束",
-      message: `已完成 ${minutes} 分钟专注，休息一下再继续吧`,
-      color: "teal",
-      autoClose: 10000,
-    });
+    // 只在本页观察到「计时中 → 归零停止」的边沿时提示一次。
+    if (wasRunningRef.current && !timerRunning && remaining === 0) {
+      const minutes = Math.max(1, Math.round(timerTotal / 60));
+      notifications.show({
+        title: "专注结束",
+        message: `已完成 ${minutes} 分钟专注，休息一下再继续吧`,
+        color: "teal",
+        autoClose: 10000,
+      });
+    }
+    wasRunningRef.current = timerRunning;
   }, [timerRunning, remaining, timerTotal]);
-
-  const resetTimer = () => {
-    setTimerRunning(false);
-    const total = Math.max(1, defaultFocus) * 60;
-    setTimerTotal(total);
-    setRemaining(total);
-  };
-
-  const toggleTimer = () => {
-    if (timerRunning) {
-      setTimerRunning(false);
-      return;
-    }
-    if (remaining === 0) {
-      const total = Math.max(1, defaultFocus) * 60;
-      setTimerTotal(total);
-      setRemaining(total);
-    }
-    setTimerRunning(true);
-  };
 
   const openSubmit = (task: TodayTask) => {
     setForm({
@@ -154,7 +132,8 @@ export default function CheckinPage() {
       planName: task.planName,
       date: todayDate,
       status: task.status ?? "completed",
-      studyDuration: task.studyDuration || defaultFocus,
+      // 已有打卡记录时如实回填（含 0 分钟）；只有未打卡才用默认专注时长。
+      studyDuration: task.checkedIn ? task.studyDuration : defaultFocus,
       weakPoints: task.weakPoints ?? "",
       remark: task.remark ?? "",
       supplement: false,

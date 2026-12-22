@@ -8,6 +8,8 @@ import { MAX_RETRIES, type ChatMessage } from "../types/message";
 const EMPTY: ChatMessage[] = [];
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
+/** token 合并刷新间隔：把高频 SSE 增量攒成一帧再写 store，减少长回答期间的 React 更新与 Markdown 解析。 */
+const TOKEN_FLUSH_MS = 40;
 
 /** 多轮追问：最多带上最近 6 条已完成轮次，单条截断到 600 字（与后端上限一致）。 */
 const HISTORY_MAX_TURNS = 6;
@@ -52,6 +54,8 @@ let activeHandle: QueryStreamHandle | null = null;
 let activeTarget: StreamTarget | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryCount = 0;
+let tokenBuffer = "";
+let tokenTimer: ReturnType<typeof setTimeout> | null = null;
 
 function patchAssistant(sessionId: string, assistantId: string, patch: AssistantPatch) {
   useHistoryStore.getState().patchMessages(sessionId, (list) =>
@@ -66,6 +70,37 @@ function patchAssistant(sessionId: string, assistantId: string, patch: Assistant
   );
 }
 
+function clearTokenTimer() {
+  if (tokenTimer !== null) {
+    clearTimeout(tokenTimer);
+    tokenTimer = null;
+  }
+}
+
+/** 把累计的 token 一次性写入消息；必须在该流结束 / 切换前调用，保证不丢尾部文本。 */
+function flushTokens() {
+  clearTokenTimer();
+  if (tokenBuffer === "" || activeTarget === null) {
+    tokenBuffer = "";
+    return;
+  }
+  const chunk = tokenBuffer;
+  tokenBuffer = "";
+  const target = activeTarget;
+  patchAssistant(target.sessionId, target.assistantId, (message) => ({
+    text: message.text + chunk,
+    ...(message.status === "reconnecting" ? { status: "streaming" as const } : {}),
+  }));
+}
+
+function scheduleTokenFlush() {
+  if (tokenTimer !== null) return;
+  tokenTimer = setTimeout(() => {
+    tokenTimer = null;
+    flushTokens();
+  }, TOKEN_FLUSH_MS);
+}
+
 function clearRetryTimer() {
   if (retryTimer !== null) {
     clearTimeout(retryTimer);
@@ -76,6 +111,7 @@ function clearRetryTimer() {
 
 function stopStream(markDone: boolean) {
   clearRetryTimer();
+  flushTokens();
   const handle = activeHandle;
   const target = activeTarget;
   activeHandle = null;
@@ -99,6 +135,8 @@ function startStream(
   history?: QueryHistoryItem[],
 ) {
   if (activeHandle !== null || retryTimer !== null) return;
+  tokenBuffer = "";
+  clearTokenTimer();
   activeTarget = { sessionId, assistantId, query, collectionId, image, history };
 
   const patch = (value: AssistantPatch) => patchAssistant(sessionId, assistantId, value);
@@ -109,13 +147,12 @@ function startStream(
     onCitations: (citations) => patch({ citations }),
     onToken: (chunk) => {
       retryCount = 0;
-      patch((message) => ({
-        text: message.text + chunk,
-        ...(message.status === "reconnecting" ? { status: "streaming" as const } : {}),
-      }));
+      tokenBuffer += chunk;
+      scheduleTokenFlush();
     },
     onDone: (done) => {
       clearRetryTimer();
+      flushTokens();
       activeHandle = null;
       activeTarget = null;
       patch({ status: "done", done });
@@ -141,6 +178,7 @@ function startStream(
         }, RETRY_DELAYS_MS[attempt - 1]);
         return;
       }
+      flushTokens();
       clearRetryTimer();
       activeTarget = null;
       patch({ status: "error", error });
@@ -155,7 +193,8 @@ export interface UseQueryStreamResult {
   ready: boolean;
   send: (text: string, image?: string) => void;
   abort: () => void;
-  retry: () => void;
+  /** 重新生成：可指定目标 assistant 消息 id；不传时回退为最近一条失败消息。 */
+  retry: (messageId?: string) => void;
 }
 
 /** 流式问答：首 token 前失败自动重连，已出 token 后中断不重连；streaming / reconnecting 由消息 status 推导。 */
@@ -205,7 +244,7 @@ export function useQueryStream(): UseQueryStreamResult {
 
   const abort = useCallback(() => stopStream(true), []);
 
-  const retry = useCallback(() => {
+  const retry = useCallback((messageId?: string) => {
     if (activeHandle !== null || retryTimer !== null) return;
     clearRetryTimer();
 
@@ -214,11 +253,18 @@ export function useQueryStream(): UseQueryStreamResult {
     if (session === undefined) return;
 
     let index = -1;
-    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
-      const message = session.messages[i];
-      if (message.role === "assistant" && message.status === "error") {
-        index = i;
-        break;
+    if (messageId !== undefined) {
+      // 「重新生成」按钮：针对被点击的那条助手消息（可以是已完成或失败消息），而不是全局最后一条错误。
+      index = session.messages.findIndex(
+        (message) => message.id === messageId && message.role === "assistant",
+      );
+    } else {
+      for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+        const message = session.messages[i];
+        if (message.role === "assistant" && message.status === "error") {
+          index = i;
+          break;
+        }
       }
     }
     if (index <= 0) return;
