@@ -35,6 +35,19 @@ New-Item -ItemType Directory -Path $SidecarDir -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $BinDir 'server.exe') -Destination (Join-Path $SidecarDir 'server-x86_64-pc-windows-msvc.exe') -Force
 
 # 3) Tauri CLI 打包 NSIS 安装包（显式带 custom-protocol，确保内嵌 dist 前端资源）
+#    开启 createUpdaterArtifacts 后打包必须提供更新签名私钥；本地默认读取 %USERPROFILE%\.tauri\studia-updater.key。
+if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+    $defaultUpdaterKey = Join-Path $env:USERPROFILE '.tauri\studia-updater.key'
+    if (Test-Path -LiteralPath $defaultUpdaterKey) {
+        $env:TAURI_SIGNING_PRIVATE_KEY = $defaultUpdaterKey
+        if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+        }
+        Write-Host "[打包] 使用更新签名密钥：$defaultUpdaterKey"
+    } else {
+        throw "未找到更新签名密钥：$defaultUpdaterKey。请先生成密钥（npx tauri signer generate --ci --write-keys $defaultUpdaterKey），或设置 TAURI_SIGNING_PRIVATE_KEY。"
+    }
+}
 Write-Host '[打包] tauri build --bundles nsis …'
 Push-Location $Root
 try {
@@ -52,6 +65,11 @@ if (-not $setup) { throw "未找到 NSIS 安装包（期望目录：$nsisDir）"
 
 New-Item -ItemType Directory -Path $InstallerDir -Force | Out-Null
 Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $InstallerDir $setup.Name) -Force
+# 更新签名文件（供 GitHub Releases / latest.json 校验使用）
+$setupSig = "$($setup.FullName).sig"
+if (Test-Path -LiteralPath $setupSig) {
+    Copy-Item -LiteralPath $setupSig -Destination (Join-Path $InstallerDir "$($setup.Name).sig") -Force
+}
 
 # Tauri CI 重新编译了带 custom-protocol 的主程序，同步回 bin\（与安装包内一致）
 $tauriApp = Join-Path $Root 'target\release\Studia.exe'

@@ -161,15 +161,32 @@ Studia/
 
 ---
 
-## 8. 已知限制
+## 8. 应用内自动更新（GitHub Releases，无需自购服务器）
+
+- **更新源**：`https://github.com/Anoryn/Studia/releases/latest/download/latest.json`，由 GitHub Releases 免费托管；客户端通过 `tauri-plugin-updater` 检查版本、下载并校验签名，安装完成后自动重启。
+- **使用方式**：应用启动时静默检查一次并提示；也可在「设置 → 关于 → 检查更新」手动检查、查看更新说明与下载进度。
+- **签名密钥**：更新包必须签名。本机密钥默认位于 `%USERPROFILE%\.tauri\studia-updater.key`（公钥已写入 `src-tauri/tauri.conf.json`，私钥切勿提交或泄露；丢失私钥后无法再向已安装用户推送更新）。
+- **GitHub Secrets**（仓库 `Settings → Secrets and variables → Actions`）：
+  - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件的完整内容（或私钥路径）；
+  - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码；当前生成的密钥无密码，留空即可。
+- **发布流程**：
+  1. 升级版本号：`package.json`、`Cargo.toml`、`src-tauri/tauri.conf.json`（并同步 lockfile）；
+  2. 提交后打标签并推送：`git tag v0.1.2 && git push origin v0.1.2`；
+  3. `.github/workflows/release.yml` 在 GitHub Actions 上构建 `server.exe` sidecar、NSIS 安装包，签名并自动创建 Release，上传安装包、`.sig` 与 `latest.json`。
+- **首次升级注意**：0.1.0 之前的安装包不包含更新模块，需要手动安装一次 0.1.1；从 0.1.1 起后续版本可在应用内自动升级。
+- **本地打包**：`scripts/package.ps1` 会自动读取上述默认私钥；也可手动设置环境变量 `TAURI_SIGNING_PRIVATE_KEY`。
+
+---
+
+## 9. 已知限制
 
 - 提醒：登录后每 60 秒轮询，到点弹应用内通知 + Windows 系统通知（`tauri-plugin-notification`）；应用需处于运行状态（可缩到托盘常驻，支持设置里开启开机自启）；提醒由拉取消息时按当天状态惰性生成。
 - PDF 仅做文本抽取（扫描版无 OCR，表格 / 公式可能丢失，建议截图后用图片提问或图片入库）；`.docx` 提取正文与表格文本；`.pptx` 按页提取文本、`.xlsx` 按工作表提取单元格文本（不含图片 / 图表 / 公式结果）。
 - 向量索引固定 1024 维，不支持运行时切换为其他维度的嵌入模型。
-- 尚未做代码签名与自动更新（升级需重新运行安装包）；知识库暂不支持批量删除与文件夹自动监听入库；前端样式令牌收敛未做（`theme.css` 字号档位与内联样式偏多）。
+- 尚未做 Windows 代码签名（首次运行可能出现 SmartScreen 提示）；自动更新依赖 GitHub Releases，国内网络下载可能较慢或需代理；知识库暂不支持批量删除与文件夹自动监听入库；前端样式令牌收敛未做（`theme.css` 字号档位与内联样式偏多）。
 
 ---
 
-## 9. 许可证
+## 10. 许可证
 
 [MIT](./LICENSE) © 2026 Anoryn

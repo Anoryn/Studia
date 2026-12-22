@@ -1,6 +1,8 @@
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { notifications } from "@mantine/notifications";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { SkeletonCard } from "./components/Skeleton";
+import { checkForUpdateOnStartup, isUpdaterSupported } from "./lib/updater";
 import RootLayout from "./layouts/RootLayout";
 import ChatPage from "./pages/ChatPage";
 import { useAuthStore } from "./stores/authStore";
@@ -43,6 +45,26 @@ function RouteFallback() {
 }
 
 export default function App() {
+  useEffect(() => {
+    if (!isUpdaterSupported()) return;
+    let cancelled = false;
+    void checkForUpdateOnStartup()
+      .then((update) => {
+        if (cancelled || !update) return;
+        notifications.show({
+          id: "studia-update-available",
+          title: "发现新版本",
+          message: `Studia v${update.version} 已发布，前往「设置 → 关于」下载更新。`,
+          color: "blue",
+          autoClose: 10000,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return (
     <Suspense fallback={<RouteFallback />}>
       <Routes>

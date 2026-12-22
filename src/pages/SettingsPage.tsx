@@ -53,12 +53,27 @@ import {
 } from "../lib/studyApi";
 import { ACCENT_OPTIONS, useAccentStore } from "../lib/accent";
 import { request } from "../lib/http";
+import {
+  checkForUpdate,
+  installPendingUpdate,
+  isUpdaterSupported,
+  type AvailableUpdate,
+  type UpdateProgress,
+} from "../lib/updater";
 import { useAuthStore } from "../stores/authStore";
 import { selectTopK, useSettingsStore } from "../stores/settingsStore";
 import { TOP_K_MAX, TOP_K_MIN } from "../types/settings";
 
 type RoleKey = "chat" | "embed" | "rerank";
 type TabKey = "model" | "general" | "about";
+
+type UpdateState =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "uptodate" }
+  | { status: "available"; info: AvailableUpdate }
+  | { status: "installing"; info: AvailableUpdate; progress: UpdateProgress }
+  | { status: "error"; message: string };
 
 interface RoleForm {
   baseUrl: string;
@@ -167,6 +182,8 @@ export default function SettingsPage() {
   const [services, setServices] = useState<ServicesStatus | null>(null);
   const [servicesLoading, setServicesLoading] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateState>({ status: "idle" });
+  const updaterSupported = isUpdaterSupported();
 
   interface BackupItem {
     name: string;
@@ -506,6 +523,35 @@ export default function SettingsPage() {
       cancelled = true;
     };
   }, []);
+
+  const handleCheckUpdate = async () => {
+    if (!updaterSupported) {
+      setUpdateState({ status: "error", message: "仅 Tauri 桌面应用支持应用内更新" });
+      return;
+    }
+    setUpdateState({ status: "checking" });
+    try {
+      const info = await checkForUpdate();
+      setUpdateState(info ? { status: "available", info } : { status: "uptodate" });
+    } catch (error) {
+      setUpdateState({ status: "error", message: describe(error) });
+    }
+  };
+
+  const handleInstallUpdate = async (info: AvailableUpdate) => {
+    setUpdateState({
+      status: "installing",
+      info,
+      progress: { phase: "downloading", downloaded: 0 },
+    });
+    try {
+      await installPendingUpdate((progress) => {
+        setUpdateState({ status: "installing", info, progress });
+      });
+    } catch (error) {
+      setUpdateState({ status: "error", message: describe(error) });
+    }
+  };
 
   const dirty = useMemo(() => {
     if (!settings) return false;
@@ -1299,7 +1345,95 @@ export default function SettingsPage() {
                   >
                     重新播放新手引导
                   </Button>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    leftSection={<IconRefresh size={14} stroke={1.9} />}
+                    loading={updateState.status === "checking"}
+                    disabled={!updaterSupported || updateState.status === "installing"}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    检查更新
+                  </Button>
                 </div>
+
+                <div
+                  style={{
+                    marginTop: 14,
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: "var(--surface-2, rgba(127,127,127,0.06))",
+                    fontSize: 12.5,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  {updateState.status === "idle" && (
+                    <span className="ls-muted">
+                      更新文件托管在 GitHub Releases，点击“检查更新”获取最新版本并自动安装。
+                    </span>
+                  )}
+                  {updateState.status === "checking" && (
+                    <span className="ls-muted">正在连接 GitHub 检查最新版本…</span>
+                  )}
+                  {updateState.status === "uptodate" && (
+                    <span style={{ color: "var(--ok)" }}>当前已是最新版本。</span>
+                  )}
+                  {updateState.status === "error" && (
+                    <span style={{ color: "var(--danger)" }}>
+                      检查或更新失败：{updateState.message}
+                    </span>
+                  )}
+                  {updateState.status === "available" && (
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <strong style={{ color: "var(--ink)" }}>
+                          发现新版本 v{updateState.info.version}
+                        </strong>
+                        <span className="ls-muted">
+                          当前 v{updateState.info.currentVersion}
+                        </span>
+                        <Button
+                          size="xs"
+                          leftSection={<IconDownload size={13} stroke={1.9} />}
+                          onClick={() => void handleInstallUpdate(updateState.info)}
+                        >
+                          下载并安装
+                        </Button>
+                      </div>
+                      {updateState.info.body && (
+                        <div
+                          className="ls-muted"
+                          style={{ marginTop: 6, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "auto" }}
+                        >
+                          {updateState.info.body}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {updateState.status === "installing" && (
+                    <div>
+                      <div style={{ color: "var(--ink)" }}>
+                        {updateState.progress.phase === "downloading" &&
+                          (updateState.progress.percent !== undefined
+                            ? `正在下载 v${updateState.info.version}：${updateState.progress.percent}%`
+                            : `正在下载 v${updateState.info.version}…`)}
+                        {updateState.progress.phase === "installing" &&
+                          `v${updateState.info.version} 下载完成，正在安装，应用即将自动重启…`}
+                        {updateState.progress.phase === "done" &&
+                          `v${updateState.info.version} 已安装，正在重启应用…`}
+                      </div>
+                      <div className="ls-muted" style={{ marginTop: 4 }}>
+                        下载期间请保持网络畅通，安装时不要手动关闭应用。
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {!updaterSupported && (
+                  <div className="ls-muted" style={{ marginTop: 8 }}>
+                    当前在浏览器中运行，应用内自动更新仅在安装后的桌面版可用。
+                  </div>
+                )}
                 <div className="ls-muted" style={{ marginTop: 12 }}>
                   为保护隐私，界面不显示本机路径、密钥内容与模型文件位置；所有数据仅保存在这台电脑上。
                 </div>

@@ -1,7 +1,7 @@
 {
   "name": "studia",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Studia 本地 AI 学习桌面应用前端 (React 19 + Vite + Mantine + Tauri 2)",
   "scripts": {
@@ -25,7 +25,9 @@
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-dialog": "^2.8.3",
     "@tauri-apps/plugin-notification": "^2.8.1",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-store": "^2.5.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "driver.js": "^1.10.1",
     "eventsource-parser": "^4.1.2",
     "katex": "^0.19.1",
