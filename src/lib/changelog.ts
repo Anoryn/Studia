@@ -13,6 +13,18 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.10",
+    date: "2026-12-22",
+    title: "全新学习界面",
+    summary: "重新设计对话、知识库、学习空间和设置，统一浅色与深色主题。",
+    highlights: [
+      "全新顶栏缩短常用入口的路径，支持 Ctrl + K 全局搜索",
+      "对话页更新输入区，让提问、上传资料和图片更容易找到",
+      "学习空间优先展示今日任务，打卡页加入独立的专注计时区",
+      "调整知识库导入、错题、复习和设置的布局，改善窄窗口体验",
+    ],
+  },
+  {
     version: "1.0.9",
     date: "2026-12-22",
     title: "安全加固与数据完整性修复",
