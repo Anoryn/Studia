@@ -2833,6 +2833,275 @@ body::before {
   color: var(--ink);
 }
 
+/* 设置中心重构：左侧分区导航 + 右侧内容（参考豆包设置 / 账号中心的分组卡片风格） */
+.ls-settings-layout {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.ls-settings-nav {
+  position: sticky;
+  top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+.ls-settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-2) var(--ease-out),
+    color var(--dur-2) var(--ease-out);
+}
+.ls-settings-nav-item:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.ls-settings-nav-item.is-active {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.ls-settings-nav-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  transition: background-color var(--dur-2) var(--ease-out);
+}
+.ls-settings-nav-item.is-active .ls-settings-nav-icon {
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.ls-settings-nav-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.ls-settings-nav-label {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ls-settings-nav-desc {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ls-settings-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.ls-settings-content .ls-card {
+  border-radius: var(--r-lg);
+}
+
+/* 关于页版本 Hero */
+.ls-app-hero {
+  padding: 18px 20px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--brand-soft) 62%, var(--surface)),
+    var(--surface) 62%
+  );
+  border-color: color-mix(in srgb, var(--brand) 18%, var(--line));
+}
+.ls-app-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.ls-app-hero-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ls-app-hero-logo {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+.ls-app-hero-title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--ink);
+}
+.ls-app-hero-sub {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.ls-app-hero-status {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* 更新公告 / 版本历史 */
+.ls-changelog-list {
+  display: flex;
+  flex-direction: column;
+}
+.ls-changelog-item {
+  display: flex;
+  gap: 12px;
+  padding-bottom: 16px;
+}
+.ls-changelog-item:last-child {
+  padding-bottom: 0;
+}
+.ls-changelog-rail {
+  position: relative;
+  width: 14px;
+  flex-shrink: 0;
+  display: flex;
+  justify-content: center;
+}
+.ls-changelog-rail::before {
+  content: '';
+  position: absolute;
+  top: 14px;
+  bottom: -16px;
+  width: 1px;
+  background: var(--line);
+}
+.ls-changelog-item:last-child .ls-changelog-rail::before {
+  display: none;
+}
+.ls-changelog-dot {
+  position: relative;
+  z-index: 1;
+  margin-top: 6px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+.ls-changelog-item.is-latest .ls-changelog-dot {
+  background: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-soft);
+}
+.ls-changelog-body {
+  flex: 1;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.ls-changelog-item.is-latest .ls-changelog-body {
+  background: color-mix(in srgb, var(--brand-soft) 32%, var(--surface));
+  border-color: color-mix(in srgb, var(--brand) 18%, var(--line));
+}
+.ls-changelog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ls-changelog-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.ls-changelog-title span {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.ls-changelog-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ls-changelog-summary {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+.ls-changelog-points {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ink-2);
+}
+.ls-changelog-points li::marker {
+  color: var(--brand);
+}
+
+@media (max-width: 900px) {
+  .ls-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ls-settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 6px;
+    gap: 6px;
+  }
+  .ls-settings-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 7px 10px;
+  }
+  .ls-settings-nav-desc {
+    display: none;
+  }
+  .ls-settings-nav-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+  }
+}
+
 /* ==========================================================================
    抽屉 / 历史
    ========================================================================== */

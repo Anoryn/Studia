@@ -20,6 +20,7 @@ import {
   IconCloudDown,
   IconDatabase,
   IconDownload,
+  IconInfoCircle,
   IconMoon,
   IconRefresh,
   IconRestore,
@@ -27,10 +28,12 @@ import {
   IconSun,
   IconTrash,
   IconUpload,
+  IconUser,
   IconX,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
 import { SkeletonCard } from "../components/Skeleton";
 import {
@@ -52,6 +55,7 @@ import {
   updateProfile,
 } from "../lib/studyApi";
 import { ACCENT_OPTIONS, useAccentStore } from "../lib/accent";
+import { UPDATE_ANNOUNCEMENTS } from "../lib/changelog";
 import { request } from "../lib/http";
 import {
   checkForUpdate,
@@ -65,7 +69,7 @@ import { selectTopK, useSettingsStore } from "../stores/settingsStore";
 import { TOP_K_MAX, TOP_K_MIN } from "../types/settings";
 
 type RoleKey = "chat" | "embed" | "rerank";
-type TabKey = "model" | "general" | "about";
+type TabKey = "model" | "general" | "data" | "account" | "about";
 
 type UpdateState =
   | { status: "idle" }
@@ -151,20 +155,28 @@ function SectionCard({
   );
 }
 
-const TABS: { key: TabKey; label: string; icon: typeof IconSparkles }[] = [
-  { key: "model", label: "模型与 API", icon: IconSparkles },
-  { key: "general", label: "检索与外观", icon: IconSun },
-  { key: "about", label: "关于", icon: IconBrain },
+const TABS: { key: TabKey; label: string; desc: string; icon: typeof IconSparkles }[] = [
+  { key: "model", label: "模型与 API", desc: "服务地址与密钥", icon: IconSparkles },
+  { key: "general", label: "通用", desc: "检索、提醒与外观", icon: IconSun },
+  { key: "data", label: "数据与备份", desc: "快照与恢复", icon: IconDatabase },
+  { key: "account", label: "账号与安全", desc: "资料、密码与注销", icon: IconUser },
+  { key: "about", label: "关于与更新", desc: "版本、公告与更新", icon: IconInfoCircle },
 ];
 
-/** 设置中心：模型服务 / 外部 API、检索、外观、关于。tab 写入 URL（?tab=model|general|about）。 */
+/** 设置中心：模型服务 / 通用 / 数据 / 账号 / 关于与更新。tab 写入 URL（?tab=model|general|data|account|about）。 */
 export default function SettingsPage() {
   const navigate = useNavigate();
   const token = useAuthStore((state) => state.token);
   const user = useAuthStore((state) => state.user);
   const [params, setParams] = useSearchParams();
   const tabParam = params.get("tab");
-  const tab: TabKey = tabParam === "general" || tabParam === "about" ? tabParam : "model";
+  const tab: TabKey =
+    tabParam === "general" ||
+    tabParam === "data" ||
+    tabParam === "account" ||
+    tabParam === "about"
+      ? tabParam
+      : "model";
 
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
@@ -505,7 +517,7 @@ export default function SettingsPage() {
   }, [user?.nickname]);
 
   useEffect(() => {
-    if (tab === "general") void loadBackups();
+    if (tab === "data") void loadBackups();
   }, [tab, loadBackups]);
 
   useEffect(() => {
@@ -718,22 +730,30 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          {/* 内页 tab */}
-          <div className="ls-settings-tabs" role="tablist" aria-label="设置分区">
-            {TABS.map(({ key, label, icon: Icon }) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={tab === key}
-                className={`ls-settings-tab${tab === key ? " is-active" : ""}`}
-                onClick={() => setTab(key)}
-              >
-                <Icon size={15} stroke={1.8} />
-                {label}
-              </button>
-            ))}
-          </div>
+          {/* 左侧分区导航 + 右侧内容（设置中心重构） */}
+          <div className="ls-settings-layout">
+            <aside className="ls-settings-nav" role="tablist" aria-label="设置分区">
+              {TABS.map(({ key, label, desc, icon: Icon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === key}
+                  className={`ls-settings-nav-item${tab === key ? " is-active" : ""}`}
+                  onClick={() => setTab(key)}
+                >
+                  <span className="ls-settings-nav-icon">
+                    <Icon size={16} stroke={1.8} />
+                  </span>
+                  <span className="ls-settings-nav-text">
+                    <span className="ls-settings-nav-label">{label}</span>
+                    <span className="ls-settings-nav-desc">{desc}</span>
+                  </span>
+                </button>
+              ))}
+            </aside>
+
+            <div className="ls-settings-content">
 
           {/* ============ 模型与 API ============ */}
           {tab === "model" && (
@@ -1083,6 +1103,25 @@ export default function SettingsPage() {
                   </div>
                 </div>
               </SectionCard>
+            </>
+          )}
+
+          {/* ============ 账号与安全 ============ */}
+          {tab === "account" && (
+            <>
+              {!token && (
+                <SectionCard title="账号与安全" subtitle="登录后可修改个人资料、密码，或管理账号">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                    <span className="ls-muted">当前未登录，登录后可以使用个人资料与账号安全功能。</span>
+                    <Button
+                      size="sm"
+                      onClick={() => navigate("/login", { state: { from: "/settings?tab=account" } })}
+                    >
+                      去登录
+                    </Button>
+                  </div>
+                </SectionCard>
+              )}
 
               {token && (
                 <SectionCard
@@ -1179,6 +1218,25 @@ export default function SettingsPage() {
                       }}
                     >
                       注销账号
+                    </Button>
+                  </div>
+                </SectionCard>
+              )}
+            </>
+          )}
+
+          {/* ============ 数据与备份 ============ */}
+          {tab === "data" && (
+            <>
+              {!token && (
+                <SectionCard title="数据与备份" subtitle="登录后可以创建、恢复和导出本机数据快照">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                    <span className="ls-muted">当前未登录，登录后可管理数据库备份。</span>
+                    <Button
+                      size="sm"
+                      onClick={() => navigate("/login", { state: { from: "/settings?tab=data" } })}
+                    >
+                      去登录
                     </Button>
                   </div>
                 </SectionCard>
@@ -1286,6 +1344,150 @@ export default function SettingsPage() {
           {/* ============ 关于 ============ */}
           {tab === "about" && (
             <>
+              {/* 版本与更新 Hero（参考豆包账号卡片的紧凑布局：左侧品牌信息，右侧胶囊按钮） */}
+              <section className="ls-card ls-app-hero">
+                <div className="ls-app-hero-top">
+                  <div className="ls-app-hero-brand">
+                    <span className="ls-app-hero-logo">
+                      <BrandMark size={38} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="ls-app-hero-title">Studia</div>
+                      <div className="ls-app-hero-sub">
+                        本地 AI 学习工作台 · 当前版本{" "}
+                        <strong className="ls-num">v{version ?? "—"}</strong>
+                      </div>
+                    </div>
+                  </div>
+                  <Button
+                    radius="xl"
+                    size="sm"
+                    leftSection={
+                      updateState.status === "available" ? (
+                        <IconDownload size={14} stroke={1.9} />
+                      ) : (
+                        <IconRefresh size={14} stroke={1.9} />
+                      )
+                    }
+                    loading={updateState.status === "checking"}
+                    disabled={!updaterSupported || updateState.status === "installing"}
+                    onClick={() => {
+                      if (updateState.status === "available") {
+                        void handleInstallUpdate(updateState.info);
+                      } else {
+                        void handleCheckUpdate();
+                      }
+                    }}
+                  >
+                    {updateState.status === "available"
+                      ? `更新到 v${updateState.info.version}`
+                      : updateState.status === "uptodate"
+                        ? "已是最新版本"
+                        : updateState.status === "installing"
+                          ? "正在更新…"
+                          : "检查更新"}
+                  </Button>
+                </div>
+
+                <div className="ls-app-hero-status">
+                  {updateState.status === "idle" && (
+                    <span className="ls-muted">
+                      更新由 GitHub Releases 托管，无需自购服务器；点击右上角即可检查新版本。
+                    </span>
+                  )}
+                  {updateState.status === "checking" && (
+                    <span className="ls-muted">正在连接 GitHub 检查最新版本…</span>
+                  )}
+                  {updateState.status === "uptodate" && (
+                    <span style={{ color: "var(--ok)" }}>
+                      当前已是最新版本{version ? ` v${version}` : ""}。
+                    </span>
+                  )}
+                  {updateState.status === "error" && (
+                    <span style={{ color: "var(--danger)" }}>
+                      检查或更新失败：{updateState.message}
+                    </span>
+                  )}
+                  {updateState.status === "available" && (
+                    <div>
+                      <div style={{ color: "var(--ink)", fontWeight: 600 }}>
+                        发现新版本 v{updateState.info.version}
+                        <span className="ls-muted" style={{ fontWeight: 400, marginLeft: 8 }}>
+                          当前 v{updateState.info.currentVersion}
+                        </span>
+                      </div>
+                      {updateState.info.body && (
+                        <div
+                          className="ls-muted"
+                          style={{ marginTop: 6, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "auto" }}
+                        >
+                          {updateState.info.body}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {updateState.status === "installing" && (
+                    <div>
+                      <div style={{ color: "var(--ink)" }}>
+                        {updateState.progress.phase === "downloading" &&
+                          (updateState.progress.percent !== undefined
+                            ? `正在下载 v${updateState.info.version}：${updateState.progress.percent}%`
+                            : `正在下载 v${updateState.info.version}…`)}
+                        {updateState.progress.phase === "installing" &&
+                          `v${updateState.info.version} 下载完成，正在安装，应用即将自动重启…`}
+                        {updateState.progress.phase === "done" &&
+                          `v${updateState.info.version} 已安装，正在重启应用…`}
+                      </div>
+                      <div className="ls-muted" style={{ marginTop: 4 }}>
+                        下载期间请保持网络畅通，安装时不要手动关闭应用。
+                      </div>
+                    </div>
+                  )}
+                  {!updaterSupported && (
+                    <div className="ls-muted" style={{ marginTop: 6 }}>
+                      当前在浏览器中运行，应用内自动更新仅在安装后的桌面版可用。
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <SectionCard
+                title="更新公告"
+                subtitle="近期版本更新与修复记录 · 离线也能查看"
+                extra={<span className="ls-chip">最新 v{UPDATE_ANNOUNCEMENTS[0]?.version ?? "—"}</span>}
+              >
+                <div className="ls-changelog-list">
+                  {UPDATE_ANNOUNCEMENTS.map((item, index) => (
+                    <article
+                      key={item.version}
+                      className={`ls-changelog-item${index === 0 ? " is-latest" : ""}`}
+                    >
+                      <div className="ls-changelog-rail" aria-hidden="true">
+                        <span className="ls-changelog-dot" />
+                      </div>
+                      <div className="ls-changelog-body">
+                        <div className="ls-changelog-head">
+                          <div className="ls-changelog-title">
+                            v{item.version}
+                            <span>{item.title}</span>
+                          </div>
+                          <div className="ls-changelog-meta">
+                            {version === item.version && <span className="ls-chip">当前版本</span>}
+                            <span className="ls-muted ls-num">{item.date}</span>
+                          </div>
+                        </div>
+                        <div className="ls-changelog-summary">{item.summary}</div>
+                        <ul className="ls-changelog-points">
+                          {item.highlights.map((point) => (
+                            <li key={point}>{point}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </SectionCard>
+
               <SectionCard title="当前配置" subtitle="保存的模型配置概览（不显示地址细节与密钥）">
                 <div className="ls-about-grid">
                   {ROLE_META.map(({ key, label, icon: Icon, tone }) => (
@@ -1320,11 +1522,7 @@ export default function SettingsPage() {
                 </div>
               </SectionCard>
 
-              <SectionCard title="应用信息" subtitle="Studia 本地 AI 学习工作台">
-                <div className="ls-kv-row" style={{ marginBottom: 12 }}>
-                  <span className="k">版本</span>
-                  <span className="v">{version ?? "—"}</span>
-                </div>
+              <SectionCard title="使用引导" subtitle="重新体验首次启动向导与新手操作提示">
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <Button
                     variant="light"
@@ -1345,101 +1543,15 @@ export default function SettingsPage() {
                   >
                     重新播放新手引导
                   </Button>
-                  <Button
-                    variant="default"
-                    size="sm"
-                    leftSection={<IconRefresh size={14} stroke={1.9} />}
-                    loading={updateState.status === "checking"}
-                    disabled={!updaterSupported || updateState.status === "installing"}
-                    onClick={() => void handleCheckUpdate()}
-                  >
-                    检查更新
-                  </Button>
                 </div>
-
-                <div
-                  style={{
-                    marginTop: 14,
-                    padding: "10px 12px",
-                    borderRadius: 10,
-                    background: "var(--surface-2, rgba(127,127,127,0.06))",
-                    fontSize: 12.5,
-                    lineHeight: 1.6,
-                  }}
-                >
-                  {updateState.status === "idle" && (
-                    <span className="ls-muted">
-                      更新文件托管在 GitHub Releases，点击“检查更新”获取最新版本并自动安装。
-                    </span>
-                  )}
-                  {updateState.status === "checking" && (
-                    <span className="ls-muted">正在连接 GitHub 检查最新版本…</span>
-                  )}
-                  {updateState.status === "uptodate" && (
-                    <span style={{ color: "var(--ok)" }}>当前已是最新版本。</span>
-                  )}
-                  {updateState.status === "error" && (
-                    <span style={{ color: "var(--danger)" }}>
-                      检查或更新失败：{updateState.message}
-                    </span>
-                  )}
-                  {updateState.status === "available" && (
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                        <strong style={{ color: "var(--ink)" }}>
-                          发现新版本 v{updateState.info.version}
-                        </strong>
-                        <span className="ls-muted">
-                          当前 v{updateState.info.currentVersion}
-                        </span>
-                        <Button
-                          size="xs"
-                          leftSection={<IconDownload size={13} stroke={1.9} />}
-                          onClick={() => void handleInstallUpdate(updateState.info)}
-                        >
-                          下载并安装
-                        </Button>
-                      </div>
-                      {updateState.info.body && (
-                        <div
-                          className="ls-muted"
-                          style={{ marginTop: 6, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "auto" }}
-                        >
-                          {updateState.info.body}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {updateState.status === "installing" && (
-                    <div>
-                      <div style={{ color: "var(--ink)" }}>
-                        {updateState.progress.phase === "downloading" &&
-                          (updateState.progress.percent !== undefined
-                            ? `正在下载 v${updateState.info.version}：${updateState.progress.percent}%`
-                            : `正在下载 v${updateState.info.version}…`)}
-                        {updateState.progress.phase === "installing" &&
-                          `v${updateState.info.version} 下载完成，正在安装，应用即将自动重启…`}
-                        {updateState.progress.phase === "done" &&
-                          `v${updateState.info.version} 已安装，正在重启应用…`}
-                      </div>
-                      <div className="ls-muted" style={{ marginTop: 4 }}>
-                        下载期间请保持网络畅通，安装时不要手动关闭应用。
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {!updaterSupported && (
-                  <div className="ls-muted" style={{ marginTop: 8 }}>
-                    当前在浏览器中运行，应用内自动更新仅在安装后的桌面版可用。
-                  </div>
-                )}
                 <div className="ls-muted" style={{ marginTop: 12 }}>
                   为保护隐私，界面不显示本机路径、密钥内容与模型文件位置；所有数据仅保存在这台电脑上。
                 </div>
               </SectionCard>
             </>
           )}
+            </div>
+          </div>
         </>
       )}
 
