@@ -154,8 +154,8 @@ export default function CheckinPage() {
       date: todayDate,
       status: task.status ?? "completed",
       studyDuration: task.studyDuration || defaultFocus,
-      weakPoints: "",
-      remark: "",
+      weakPoints: task.weakPoints ?? "",
+      remark: task.remark ?? "",
       supplement: false,
     });
   };

@@ -44,6 +44,9 @@ const IMAGE_SYSTEM_PROMPT: &str = "你是一个看图讲题的助手。\n\
 /// 仅发图不打字时的默认检索/提问文本。
 const DEFAULT_IMAGE_QUERY: &str = "请识别并解答图片中的问题。";
 
+/// 知识库没有任何可引用内容时的固定答复：避免返回空 answer 让前端渲染空白气泡。
+const NO_CONTEXT_ANSWER: &str = "根据已有资料无法回答该问题";
+
 /// 聊天图片 Data URL 上限（base64 字符数，约 9 MB 二进制）。
 const MAX_IMAGE_DATA_URL_BYTES: usize = 12 * 1024 * 1024;
 
@@ -224,7 +227,7 @@ pub async fn query(
     if context.is_empty() && !has_image {
         tracing::warn!(query_chars = query.chars().count(), "no candidate retrieved, nothing to generate from");
         return Ok(Json(QueryResponse {
-            answer: String::new(),
+            answer: NO_CONTEXT_ANSWER.to_string(),
             citations: Vec::new(),
         }));
     }
@@ -407,6 +410,13 @@ async fn run_query_stream(
     if context.is_empty() && !has_image {
         tracing::warn!(query_chars = query.chars().count(), "no candidate retrieved, nothing to generate from");
         let total_ms = retrieve_ms + rerank_ms;
+        // 没有可生成的内容时也给出明确答复，前端不会显示空白气泡。
+        emit_named(
+            &mut tx,
+            "token",
+            json!({ "text": NO_CONTEXT_ANSWER }).to_string(),
+        )
+        .await;
         emit_named(
             &mut tx,
             "done",

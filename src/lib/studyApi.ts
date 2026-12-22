@@ -56,6 +56,9 @@ export interface TodayTask {
   checkinId: string | null;
   status: "completed" | "incomplete" | "partial" | null;
   studyDuration: number;
+  /** 已有打卡记录里的薄弱点 / 备注（未打卡时为 null），修改打卡时用于回填。 */
+  weakPoints: string | null;
+  remark: string | null;
   date: string;
 }
 
@@ -142,6 +145,8 @@ export interface DiagnosisWeakPoint {
 export interface DiagnosisData {
   planName: string;
   planDuration: number;
+  /** 本次统计范围与计划周期取交集后的天数（完成率分母）。 */
+  scopeDays?: number;
   totalCheckins: number;
   completedCheckins: number;
   completionRate: number;

@@ -222,11 +222,13 @@ export default function MistakesPage() {
       const payload = {
         title: form.title.trim(),
         content: form.content.trim(),
-        answer: form.answer.trim() || undefined,
-        analysis: form.analysis.trim() || undefined,
-        tags: form.tags.trim() || undefined,
-        weakPointName: form.weakPointName.trim() || undefined,
-        planId: form.planId || undefined,
+        // 编辑时显式发送空字符串：后端把空串归一为 None（清空字段），
+        // 而省略字段会被当成「保持不变」。
+        answer: form.answer.trim(),
+        analysis: form.analysis.trim(),
+        tags: form.tags.trim(),
+        weakPointName: form.weakPointName.trim(),
+        planId: form.planId ?? "",
       };
       if (editing) {
         await updateMistake(editing.id, payload);

@@ -45,29 +45,39 @@ async fn write_text(
     if request.content.len() > MAX_TEXT_BYTES {
         return Err(AppError::bad_request("内容超过 4 MB 限制"));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| AppError::bad_request(format!("无法创建目录：{error}")))?;
+    let display_path = path.display().to_string();
+    let content = request.content;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("无法创建目录：{error}"))?;
+            }
         }
-    }
-    std::fs::write(&path, request.content.as_bytes())
-        .map_err(|error| AppError::bad_request(format!("写入失败：{error}")))?;
+        std::fs::write(&path, content.as_bytes()).map_err(|error| format!("写入失败：{error}"))
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("write task failed: {error}")))?
+    .map_err(AppError::bad_request)?;
     Ok(Json(json!({
         "message": "已保存",
-        "path": path.display().to_string(),
+        "path": display_path,
     })))
 }
 
 async fn read_text(_: AuthUser, Json(request): Json<PathRequest>) -> Result<Json<Value>, AppError> {
     let path = checked_path(&request.path)?;
-    let meta = std::fs::metadata(&path)
-        .map_err(|error| AppError::bad_request(format!("读取失败：{error}")))?;
-    if meta.len() as usize > MAX_TEXT_BYTES {
-        return Err(AppError::bad_request("文件超过 4 MB 限制"));
-    }
-    let content = std::fs::read_to_string(&path)
-        .map_err(|error| AppError::bad_request(format!("读取失败（需为 UTF-8 文本）：{error}")))?;
+    let content = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let meta = std::fs::metadata(&path).map_err(|error| format!("读取失败：{error}"))?;
+        if meta.len() as usize > MAX_TEXT_BYTES {
+            return Err("文件超过 4 MB 限制".to_string());
+        }
+        std::fs::read_to_string(&path)
+            .map_err(|error| format!("读取失败（需为 UTF-8 文本）：{error}"))
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("read task failed: {error}")))?
+    .map_err(AppError::bad_request)?;
     Ok(Json(json!({ "content": content })))
 }
 

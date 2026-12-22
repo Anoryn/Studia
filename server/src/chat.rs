@@ -78,12 +78,11 @@ async fn upsert_session(
         conn.execute(
             "INSERT INTO chat_sessions (id, user_id, title, pinned, updated_at, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT(user_id, id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
                 updated_at = excluded.updated_at,
-                data = excluded.data
-             WHERE excluded.user_id = chat_sessions.user_id",
+                data = excluded.data",
             params![id, user_id, title, pinned, request.updated_at, request.data],
         )
     })?;

@@ -70,12 +70,30 @@ impl Embedder {
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Result<Self> {
+        Self::with_api_key_timeout(base_url, model, api_key, REQUEST_TIMEOUT)
+    }
+
+    /// 自定义超时的构造器：设置页保存前的维度探测使用短超时，避免不可达地址卡住请求。
+    pub fn with_api_key_timeout(
+        base_url: impl AsRef<str>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let config = ServiceConfig {
             base_url: base_url.as_ref().to_string(),
             model: model.into(),
             api_key: api_key.into(),
         };
-        Self::shared(Arc::new(RwLock::new(config)))
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self {
+            client,
+            config: Arc::new(RwLock::new(config)),
+            query_cache: Arc::new(Mutex::new(VecDeque::with_capacity(QUERY_CACHE_CAPACITY))),
+        })
     }
 
     /// 与设置中心共用同一份配置句柄。

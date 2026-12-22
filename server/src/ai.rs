@@ -627,9 +627,24 @@ async fn create_diagnosis(
         })
         .collect();
 
-    let total_days = diff_days_inclusive(&plan.start_date, &plan.end_date).max(1);
+    let plan_duration = diff_days_inclusive(&plan.start_date, &plan.end_date).max(1);
+    // 完成率的分母取「所选统计范围与计划周期的交集天数」：
+    // 用户选择日期区间时不能仍拿整个计划天数作分母，否则按区间筛选后的完成率会失真。
+    let scope_start = match &start_filter {
+        Some(start) if start.as_str() > plan.start_date.as_str() => start.as_str(),
+        _ => plan.start_date.as_str(),
+    };
+    let scope_end = match &end_filter {
+        Some(end) if end.as_str() < plan.end_date.as_str() => end.as_str(),
+        _ => plan.end_date.as_str(),
+    };
+    let scope_days = if scope_start <= scope_end {
+        diff_days_inclusive(scope_start, scope_end).max(1)
+    } else {
+        1
+    };
     let completed = filtered.iter().filter(|item| item.status == "completed").count();
-    let completion_rate = completed as f64 / total_days as f64 * 100.0;
+    let completion_rate = completed as f64 / scope_days as f64 * 100.0;
     let avg_duration = if filtered.is_empty() {
         0.0
     } else {
@@ -661,7 +676,8 @@ async fn create_diagnosis(
 
     let data = json!({
         "planName": plan.name,
-        "planDuration": total_days,
+        "planDuration": plan_duration,
+        "scopeDays": scope_days,
         "totalCheckins": filtered.len(),
         "completedCheckins": completed,
         "completionRate": round1(completion_rate),

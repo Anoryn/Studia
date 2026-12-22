@@ -13,8 +13,10 @@ use crate::embedder::EMBEDDING_DIM;
 use crate::error::AppError;
 
 /// 当前库结构版本（`PRAGMA user_version`）。
-/// v0 → v1：旧 `chunks(vector BLOB)` 升级为 documents / chunks / chunk_vectors(vec0)；v1 → v2：新增 `chat_sessions`。
-pub const SCHEMA_VERSION: i64 = 3;
+/// v0 → v1：旧 `chunks(vector BLOB)` 升级为 documents / chunks / chunk_vectors(vec0)；
+/// v1 → v2：新增 `chat_sessions`；v2 → v3：复习记录加入 SM-2 字段；
+/// v3 → v4：`chat_sessions` 主键改为 `(user_id, id)`，支持不同账号使用相同会话 id。
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 数据库文件旁自动备份目录名。
 const BACKUP_DIR: &str = "backups";
@@ -190,14 +192,17 @@ CREATE TABLE IF NOT EXISTS app_settings (
 "#;
 
 /// v2：对话页会话的服务端持久化（`data` 为前端 Session JSON 整包）。
+/// v4 起主键为 `(user_id, id)`：会话 id 由前端生成，不同账号可能产生相同 id，
+/// 使用全局单列主键会让后一个账号的写入静默失败。
 const CHAT_SESSIONS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chat_sessions (
-    id         TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL,
+    id         TEXT NOT NULL,
     title      TEXT NOT NULL DEFAULT '',
     pinned     INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
-    data       TEXT NOT NULL
+    data       TEXT NOT NULL,
+    PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id, updated_at);
 "#;
@@ -581,6 +586,11 @@ fn migrate_connection(conn: &Connection, from_version: i64) -> anyhow::Result<bo
             }
         }
     }
+    // v4：旧版 chat_sessions 以 id 为单列主键，重建为 (user_id, id) 复合主键。
+    if from_version < 4 && chat_sessions_has_legacy_pk(conn)? {
+        rebuild_chat_sessions_primary_key(conn)?;
+        migrated = true;
+    }
     // 幂等兜底：确保知识库表与虚表存在；版本号推进到当前值。
     conn.execute_batch(KB_SCHEMA)?;
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -609,6 +619,52 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> anyhow::Res
         }
     }
     Ok(false)
+}
+
+/// 旧版 `chat_sessions` 是否是 `id` 单列主键（需要迁移到 `(user_id, id)` 复合主键）。
+fn chat_sessions_has_legacy_pk(conn: &Connection) -> anyhow::Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(chat_sessions)")?;
+    let mut rows = stmt.query([])?;
+    let mut pk_columns: Vec<(i64, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let pk: i64 = row.get(5)?;
+        if pk > 0 {
+            pk_columns.push((pk, name));
+        }
+    }
+    pk_columns.sort_by_key(|(order, _)| *order);
+    Ok(pk_columns.len() == 1 && pk_columns[0].1 == "id")
+}
+
+fn rebuild_chat_sessions_primary_key(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE chat_sessions_v4 (
+            user_id    TEXT NOT NULL,
+            id         TEXT NOT NULL,
+            title      TEXT NOT NULL DEFAULT '',
+            pinned     INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            data       TEXT NOT NULL,
+            PRIMARY KEY (user_id, id)
+        );
+        INSERT OR REPLACE INTO chat_sessions_v4 (user_id, id, title, pinned, updated_at, data)
+            SELECT user_id, id, title, pinned, updated_at, data FROM chat_sessions;
+        DROP TABLE chat_sessions;
+        ALTER TABLE chat_sessions_v4 RENAME TO chat_sessions;
+        CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id, updated_at);",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// v0 → v1：把旧 `chunks(id, text, vector BLOB, source, chunk_path[, collection_id])` 搬迁为

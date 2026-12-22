@@ -27,6 +27,7 @@ import {
   IconSun,
   IconTrash,
   IconUpload,
+  IconX,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -152,6 +153,12 @@ export default function SettingsPage() {
 
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  /** 已保存的 Key 需要清空时先打标记，保存时显式发送 apiKey: ""（后端语义：清空 Key）。 */
+  const [clearKeys, setClearKeys] = useState<Record<RoleKey, boolean>>({
+    chat: false,
+    embed: false,
+    rerank: false,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -167,6 +174,7 @@ export default function SettingsPage() {
     modified: string;
   }
   const [backups, setBackups] = useState<BackupItem[]>([]);
+  const [showAllBackups, setShowAllBackups] = useState(false);
   const [backupDir, setBackupDir] = useState<string | null>(null);
   const [backupLoading, setBackupLoading] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
@@ -246,6 +254,7 @@ export default function SettingsPage() {
       const data = await getSettings();
       setSettings(data);
       setForm(formFromSettings(data));
+      setClearKeys({ chat: false, embed: false, rerank: false });
       setStudyEnabled(data.study.remindersEnabled);
       setReminderTime(data.study.reminderTime);
       setFocusMinutes(data.study.focusMinutes);
@@ -434,10 +443,19 @@ export default function SettingsPage() {
   const confirmDeleteAccount = async () => {
     setDeleting(true);
     try {
+      const userId = useAuthStore.getState().user?.userId ?? null;
       await deleteAccount(deletePassword);
       setDeleteOpen(false);
       setDeletePassword("");
       await useAuthStore.getState().logout();
+      if (userId !== null) {
+        try {
+          const mod = await import("../stores/historyStore");
+          await mod.clearUserHistory(userId);
+        } catch {
+          // 本地会话存储不可用时忽略
+        }
+      }
       notifications.show({ message: "账号已注销，所有数据已删除", color: "green" });
       navigate("/login", { replace: true });
     } catch (err) {
@@ -497,39 +515,57 @@ export default function SettingsPage() {
       return (
         next.baseUrl.trim() !== current.baseUrl ||
         next.model.trim() !== current.model ||
-        next.apiKey.trim() !== ""
+        next.apiKey.trim() !== "" ||
+        clearKeys[key]
       );
     });
-  }, [settings, form]);
+  }, [settings, form, clearKeys]);
 
   const updateRole = (key: RoleKey, patch: Partial<RoleForm>) => {
     setForm((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }));
+  };
+
+  const updateApiKey = (key: RoleKey, value: string) => {
+    setClearKeys((prev) => ({ ...prev, [key]: false }));
+    updateRole(key, { apiKey: value });
+  };
+
+  const toggleClearKey = (key: RoleKey) => {
+    setClearKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+    updateRole(key, { apiKey: "" });
   };
 
   const save = async () => {
     setSaving(true);
     setFormError(null);
     try {
+      const keyPayload = (key: RoleKey) => {
+        const entered = form[key].apiKey.trim();
+        if (entered !== "") return { apiKey: entered };
+        if (clearKeys[key]) return { apiKey: "" };
+        return {};
+      };
       const payload = {
         chat: {
           baseUrl: form.chat.baseUrl.trim(),
           model: form.chat.model.trim(),
-          ...(form.chat.apiKey.trim() ? { apiKey: form.chat.apiKey.trim() } : {}),
+          ...keyPayload("chat"),
         },
         embed: {
           baseUrl: form.embed.baseUrl.trim(),
           model: form.embed.model.trim(),
-          ...(form.embed.apiKey.trim() ? { apiKey: form.embed.apiKey.trim() } : {}),
+          ...keyPayload("embed"),
         },
         rerank: {
           baseUrl: form.rerank.baseUrl.trim(),
           model: form.rerank.model.trim(),
-          ...(form.rerank.apiKey.trim() ? { apiKey: form.rerank.apiKey.trim() } : {}),
+          ...keyPayload("rerank"),
         },
       };
       const next = await updateSettings(payload);
       setSettings(next);
       setForm(formFromSettings(next));
+      setClearKeys({ chat: false, embed: false, rerank: false });
       notifications.show({
         id: SAVED_NOTIFICATION_ID,
         message: "模型配置已保存并立即生效",
@@ -749,10 +785,32 @@ export default function SettingsPage() {
                           label="API Key"
                           type="password"
                           autoComplete="off"
-                          placeholder={view.hasApiKey ? "已保存，留空保持不变" : "未设置，可留空"}
+                          placeholder={
+                            clearKeys[key]
+                              ? "保存后将清空已保存的 Key（点击右侧 × 可取消）"
+                              : view.hasApiKey
+                                ? "已保存，留空保持不变"
+                                : "未设置，可留空"
+                          }
                           value={form[key].apiKey}
-                          onChange={(event) => updateRole(key, { apiKey: event.currentTarget.value })}
+                          onChange={(event) => updateApiKey(key, event.currentTarget.value)}
                           disabled={!token}
+                          rightSection={
+                            view.hasApiKey && token ? (
+                              <Tooltip label={clearKeys[key] ? "取消清空" : "清空已保存的 Key"}>
+                                <ActionIcon
+                                  variant="subtle"
+                                  size="sm"
+                                  radius="sm"
+                                  color={clearKeys[key] ? "orange" : "gray"}
+                                  aria-label={clearKeys[key] ? "取消清空 API Key" : "清空已保存的 API Key"}
+                                  onClick={() => toggleClearKey(key)}
+                                >
+                                  <IconX size={13} stroke={1.9} />
+                                </ActionIcon>
+                              </Tooltip>
+                            ) : undefined
+                          }
                         />
                       </div>
 
@@ -779,7 +837,11 @@ export default function SettingsPage() {
                     variant="default"
                     size="sm"
                     disabled={!dirty || saving}
-                    onClick={() => setForm(formFromSettings(settings))}
+                    onClick={() => {
+                      if (!settings) return;
+                      setForm(formFromSettings(settings));
+                      setClearKeys({ chat: false, embed: false, rerank: false });
+                    }}
                   >
                     撤销
                   </Button>
@@ -1113,7 +1175,7 @@ export default function SettingsPage() {
                     <div className="ls-muted">还没有备份记录，点击「立即备份」生成第一份快照。</div>
                   ) : (
                     <div className="ls-backup-list">
-                      {backups.slice(0, 6).map((item) => (
+                      {(showAllBackups ? backups : backups.slice(0, 6)).map((item) => (
                         <div key={item.name} className="ls-backup-row">
                           <span className="ls-backup-name">{item.name}</span>
                           <span className="ls-muted ls-num">
@@ -1143,6 +1205,17 @@ export default function SettingsPage() {
                           </span>
                         </div>
                       ))}
+                    </div>
+                  )}
+                  {backups.length > 6 && (
+                    <div style={{ marginTop: 8 }}>
+                      <Button
+                        variant="subtle"
+                        size="xs"
+                        onClick={() => setShowAllBackups((value) => !value)}
+                      >
+                        {showAllBackups ? "收起" : `查看全部 ${backups.length} 份备份`}
+                      </Button>
                     </div>
                   )}
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>

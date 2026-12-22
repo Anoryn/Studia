@@ -149,44 +149,66 @@ export default function DocumentsPage() {
     async (paths: string[]) => {
       const runId = ++runRef.current;
       setLastPaths(paths);
+      setNotice(null);
+      setIngestWarning(null);
+      setFailedFiles([]);
+
+      const allFailures: FailedFile[] = [];
+      const warningParts: string[] = [];
+      const summaryParts: string[] = [];
+      let allOk = true;
+      let cancelled = false;
+
       for (const path of paths) {
-        setNotice(null);
-        setIngestWarning(null);
-        setFailedFiles([]);
+        if (runRef.current !== runId) return;
         try {
           const { id } = await startIngestJob(path, collectionParam);
           if (runRef.current !== runId) return;
           const view = await waitForJob(id, runId);
-          setFailedFiles(view.failed_files);
+          if (runRef.current !== runId) return;
+
+          allFailures.push(...view.failed_files);
+          if (view.warning) warningParts.push(view.warning);
 
           if (view.status === "done") {
-            const failedSuffix =
-              view.failed_files.length > 0 ? `（${view.failed_files.length} 个文件失败）` : "";
-            setNotice({
-              kind: view.failed_files.length > 0 ? "error" : "success",
-              message:
-                view.chunks === 0
-                  ? `${view.source} 没有可索引的内容（0 个片段）${failedSuffix}`
-                  : `已索引 ${view.source} · ${view.chunks} 个片段${failedSuffix}`,
-            });
-            setIngestWarning(view.warning ?? null);
+            if (view.chunks === 0) {
+              summaryParts.push(`${view.source} 没有可索引的内容（0 个片段）`);
+              allOk = false;
+            } else {
+              summaryParts.push(`已索引 ${view.source} · ${view.chunks} 个片段`);
+            }
           } else if (view.status === "cancelled") {
-            setNotice({
-              kind: "error",
-              message:
-                view.completed.length > 0
-                  ? `已取消导入（此前已完成 ${view.completed.length} 个文件：${view.completed.join("、")}）`
-                  : "已取消导入，本次没有写入任何内容",
-            });
+            allOk = false;
+            cancelled = true;
+            summaryParts.push(
+              view.completed.length > 0
+                ? `已取消导入（此前已完成 ${view.completed.length} 个文件：${view.completed.join("、")}）`
+                : "已取消导入，本次没有写入任何内容",
+            );
+            break;
           } else {
-            setNotice({ kind: "error", message: view.error ?? `${baseName(path)}：导入失败` });
+            allOk = false;
+            summaryParts.push(view.error ?? `${baseName(path)}：导入失败`);
           }
         } catch (error) {
           if (runRef.current !== runId) return;
-          setNotice({ kind: "error", message: `${baseName(path)}：${describe(error)}` });
+          allOk = false;
+          summaryParts.push(`${baseName(path)}：${describe(error)}`);
         }
       }
-      if (runRef.current === runId) setJob(null);
+
+      if (runRef.current !== runId) return;
+      const failedSuffix =
+        allFailures.length > 0 ? `（${allFailures.length} 个文件失败）` : "";
+      setFailedFiles(allFailures);
+      setIngestWarning(warningParts.length > 0 ? warningParts.join("；") : null);
+      if (summaryParts.length > 0) {
+        setNotice({
+          kind: allOk && allFailures.length === 0 ? "success" : "error",
+          message: `${summaryParts.join("；")}${failedSuffix}`,
+        });
+      }
+      if (!cancelled) setJob(null);
       await refresh();
       await loadCollections();
     },

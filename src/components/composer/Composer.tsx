@@ -38,7 +38,10 @@ export default function Composer({
   const [imageBusy, setImageBusy] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const busy = streaming || disabled || isUploading || imageBusy;
+  // 重连期间仍处于一次生成流程中：必须禁用输入与发送，并保留「停止」按钮，
+  // 否则用户提交的内容会被 useQueryStream 直接忽略、输入框又被清空。
+  const generating = streaming || reconnecting;
+  const busy = generating || disabled || isUploading || imageBusy;
   const canSend = (value.trim().length > 0 || image !== null) && !busy;
 
   useEffect(() => {
@@ -168,15 +171,15 @@ export default function Composer({
             maxRows={6}
             disabled={busy}
             placeholder={
-              streaming
-                ? reconnecting
-                  ? "重连中…"
-                  : "生成中…"
-                : disabled
-                  ? "正在载入会话…"
-                  : image !== null
-                    ? "补充你的问题（可留空，直接让 AI 识别并解答图片）…"
-                    : "基于本地知识库提问，或粘贴一张题目截图…"
+              reconnecting
+                ? "重连中…"
+                : streaming
+                  ? "生成中…"
+                  : disabled
+                    ? "正在载入会话…"
+                    : image !== null
+                      ? "补充你的问题（可留空，直接让 AI 识别并解答图片）…"
+                      : "基于本地知识库提问，或粘贴一张题目截图…"
             }
             aria-label="提问输入框"
             value={value}
@@ -234,7 +237,7 @@ export default function Composer({
           />
         </span>
 
-        {streaming ? (
+        {generating ? (
           <ActionIcon
             className="ls-send"
             variant="default"

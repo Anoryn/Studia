@@ -23,19 +23,63 @@ const store = new LazyStore(STORE_FILE, { autoSave: false });
 
 const SAVE_DEBOUNCE_MS = 300;
 const SERVER_SYNC_DEBOUNCE_MS = 1200;
+const SCOPE_LS_KEY = "studia:history-scope";
+
+/**
+ * 本地会话按账号分区：游客与每个 userId 各自一组存储 key，
+ * 避免同一台机器切换账号时把上一个账号的会话合并/上传到新账号。
+ * `activeScope === null` 表示游客（沿用旧的 `sessions` / `currentSessionId` key）。
+ */
+let activeScope: string | null = null;
+
+interface ScopeKeys {
+  sessions: string;
+  current: string;
+  deleted: string;
+}
+
+function scopeKeys(scope: string | null): ScopeKeys {
+  if (scope === null) {
+    return { sessions: KEY_SESSIONS, current: KEY_CURRENT, deleted: "deletedSessionIds" };
+  }
+  return {
+    sessions: `${KEY_SESSIONS}:${scope}`,
+    current: `${KEY_CURRENT}:${scope}`,
+    deleted: `deletedSessionIds:${scope}`,
+  };
+}
+
+function readStoredScope(): string | null {
+  try {
+    const value = localStorage.getItem(SCOPE_LS_KEY);
+    return value !== null && value.trim() !== "" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistScope(scope: string | null): void {
+  try {
+    if (scope !== null) localStorage.setItem(SCOPE_LS_KEY, scope);
+    else localStorage.removeItem(SCOPE_LS_KEY);
+  } catch {
+    // localStorage 不可用时只在内存保留分区状态。
+  }
+}
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
-/** 一旦确认落盘不可用（例如跑在浏览器里），后续不再重试，免得刷屏。 */
-let storageDisabled = false;
+/** 一旦确认落盘不可用（例如跑在浏览器里 / 无窗口测试环境），后续不再重试，免得刷屏。 */
+let storageDisabled = typeof window === "undefined";
 
 async function writeNow(
+  keys: ScopeKeys,
   sessions: Session[],
   currentSessionId: string | null,
 ): Promise<void> {
   if (storageDisabled) return;
   try {
-    await store.set(KEY_SESSIONS, sessions);
-    await store.set(KEY_CURRENT, currentSessionId);
+    await store.set(keys.sessions, sessions);
+    await store.set(keys.current, currentSessionId);
     await store.save();
   } catch (error) {
     storageDisabled = true;
@@ -43,20 +87,74 @@ async function writeNow(
   }
 }
 
+interface LoadedScope {
+  sessions: Session[];
+  current: string | null;
+}
+
+/** 读取某个分区的会话、当前选中会话与本地删除墓碑。 */
+async function loadScope(scope: string | null): Promise<LoadedScope> {
+  const keys = scopeKeys(scope);
+  let sessions: Session[] = [];
+  let current: string | null = null;
+  deletedIds = new Set<string>();
+
+  if (!storageDisabled) {
+    try {
+      const saved = await store.get<Session[]>(keys.sessions);
+      if (Array.isArray(saved)) sessions = saved;
+      const savedCurrent = await store.get<string | null>(keys.current);
+      if (typeof savedCurrent === "string") current = savedCurrent;
+      const savedDeleted = await store.get<string[]>(keys.deleted);
+      if (Array.isArray(savedDeleted)) {
+        deletedIds = new Set(savedDeleted.filter((id): id is string => typeof id === "string"));
+      }
+    } catch (error) {
+      storageDisabled = true;
+      console.warn("[history] 读取会话失败，本次运行只在内存保留：", error);
+    }
+  }
+
+  if (sessions.length === 0) sessions = [newSession()];
+  // 旧数据（消息无 `collectionId`）只在内存归一为 `null`（全库），不回写磁盘。
+  sessions = normalizeSessions(sessions);
+  const keep = current !== null && sessions.some((s) => s.id === current);
+  return { sessions, current: keep ? current : sessions[0].id };
+}
+
 // ---- 服务端同步 ----
 
 const pendingUpserts = new Set<string>();
 const pendingDeletes = new Set<string>();
+/** 本地已删除、但服务端可能还没删掉的会话 id（持久化到当前分区，用于离线删除/失败重试）。 */
+let deletedIds = new Set<string>();
 let serverSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let serverSyncing = false;
+let syncAgain = false;
 
 /** 空会话（刚点「新对话」还没提问）不上传，避免在服务端堆积空壳。 */
 function isSyncable(session: Session): boolean {
   return session.messages.length > 0;
 }
 
+function rememberDeleted(id: string): void {
+  deletedIds.add(id);
+  void persistDeleted().catch(() => undefined);
+}
+
+async function persistDeleted(): Promise<void> {
+  if (storageDisabled) return;
+  try {
+    await store.set(scopeKeys(activeScope).deleted, [...deletedIds]);
+    await store.save();
+  } catch (error) {
+    storageDisabled = true;
+    console.warn("[history] 删除墓碑落盘失败：", error);
+  }
+}
+
 function queueServerSync(upsertId?: string, deleteId?: string) {
-  if (!getAuthToken()) return;
+  if (!getAuthToken() || activeScope === null) return;
   if (upsertId) pendingUpserts.add(upsertId);
   if (deleteId) {
     pendingDeletes.add(deleteId);
@@ -70,19 +168,29 @@ function queueServerSync(upsertId?: string, deleteId?: string) {
 }
 
 async function flushServerSync(): Promise<void> {
-  if (serverSyncing || !getAuthToken()) return;
+  if (!getAuthToken() || activeScope === null) return;
+  if (serverSyncing) {
+    // 正在同步时又有新变更：等在途同步结束后再补一次，不能把这次调度吞掉。
+    syncAgain = true;
+    return;
+  }
   serverSyncing = true;
   try {
     // 先删后写：已删除的会话不能被待写队列重新写回。
-    const deletes = [...pendingDeletes];
+    // 同时带上本地墓碑里尚未删成功的 id，避免一次失败后永远不重试。
+    const deletes = new Set([...pendingDeletes, ...deletedIds]);
     pendingDeletes.clear();
     for (const id of deletes) {
       try {
         await deleteServerSession(id);
+        deletedIds.delete(id);
       } catch {
-        // 离线等失败直接放弃：下次登录时做整体对比同步会重新对齐。
+        // 保留墓碑，下次登录整体同步或下一次变更时继续重试。
+        deletedIds.add(id);
       }
     }
+    if (deletes.size > 0) await persistDeleted();
+
     const upserts = [...pendingUpserts];
     pendingUpserts.clear();
     const { sessions } = useHistoryStore.getState();
@@ -98,13 +206,17 @@ async function flushServerSync(): Promise<void> {
           data: JSON.stringify(session),
         });
       } catch {
-        // 放回队列，等下一次变更触发的防抖周期再试。
+        // 放回队列，等下一次变更触发的防抖周期再重试。
         pendingUpserts.add(id);
         break;
       }
     }
   } finally {
     serverSyncing = false;
+    if (syncAgain) {
+      syncAgain = false;
+      void flushServerSync();
+    }
   }
 }
 
@@ -130,26 +242,42 @@ function parseServerSession(row: ServerSessionRow): Session | null {
 }
 
 /**
- * 登录后 / 启动时与服务端合并：同一会话取 updatedAt 较新的一份；
- * 本地更新或服务端没有的会话上传；空会话草稿只留在本地。
- * 未登录或服务端不可达时静默跳过，完全不影响本地使用。
+ * 登录后 / 启动时与当前账号的服务端会话合并：同一会话取 updatedAt 较新的一份；
+ * 本地更新或服务端没有的会话上传；本地删除墓碑先同步删除；空会话草稿只留在本地。
+ * 未登录、游客分区或服务端不可达时静默跳过，完全不影响本地使用。
  */
 export async function syncSessionsWithServer(): Promise<void> {
-  if (!getAuthToken()) return;
+  if (!getAuthToken() || activeScope === null) return;
   const { sessions: localSessions, currentSessionId, hydrated } = useHistoryStore.getState();
   if (!hydrated) return;
 
   let rows: ServerSessionRow[];
   try {
-    rows = await listServerSessions();
+    const fetched = await listServerSessions();
+    if (!Array.isArray(fetched)) return;
+    rows = fetched;
   } catch {
     return;
   }
 
+  // 先把本地删除墓碑落到服务端；删除失败的 id 保留在墓碑里，本次合并也不把它带回来。
+  const tombstones = [...deletedIds];
+  for (const id of tombstones) {
+    try {
+      await deleteServerSession(id);
+      deletedIds.delete(id);
+    } catch {
+      // 下次再试
+    }
+  }
+  if (tombstones.length > 0) await persistDeleted();
+
   const serverById = new Map<string, Session>();
   for (const row of rows) {
     const session = parseServerSession(row);
-    if (session && isSyncable(session)) serverById.set(session.id, session);
+    if (session && isSyncable(session) && !deletedIds.has(session.id)) {
+      serverById.set(session.id, session);
+    }
   }
 
   const merged = new Map<string, Session>();
@@ -192,7 +320,7 @@ export async function syncSessionsWithServer(): Promise<void> {
       sessions: next,
       currentSessionId: keepCurrent ? currentSessionId : next[0].id,
     });
-    await writeNow(next, keepCurrent ? currentSessionId : next[0].id);
+    await writeNow(scopeKeys(activeScope), next, keepCurrent ? currentSessionId : next[0].id);
   }
 
   // 把本地较新的会话推给服务端（顺序执行，失败即停，后续由防抖队列兜底）。
@@ -207,6 +335,83 @@ export async function syncSessionsWithServer(): Promise<void> {
       });
     } catch {
       break;
+    }
+  }
+}
+
+/**
+ * 切换本地会话分区（登录 / 退出 / 启动恢复用户信息时调用）。
+ * 切走前先同步落盘旧分区，切换后清空同步队列并加载目标分区。
+ */
+export async function setHistoryScope(nextScope: string | null): Promise<void> {
+  if (nextScope === activeScope) {
+    if (nextScope !== null && getAuthToken()) void syncSessionsWithServer();
+    return;
+  }
+
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (serverSyncTimer !== null) {
+    clearTimeout(serverSyncTimer);
+    serverSyncTimer = null;
+  }
+  pendingUpserts.clear();
+  pendingDeletes.clear();
+  syncAgain = false;
+
+  const state = useHistoryStore.getState();
+  if (state.hydrated) {
+    await writeNow(scopeKeys(activeScope), state.sessions, state.currentSessionId);
+  }
+
+  activeScope = nextScope;
+  persistScope(nextScope);
+  const loaded = await loadScope(nextScope);
+  useHistoryStore.setState({
+    sessions: loaded.sessions,
+    currentSessionId: loaded.current,
+    hydrated: true,
+  });
+
+  if (nextScope !== null && getAuthToken()) {
+    void syncSessionsWithServer();
+  }
+}
+
+/** 注销账号时清掉该账号留在本机的会话分区与墓碑（调用方通常先完成 logout 切到游客分区）。 */
+export async function clearUserHistory(userId: string): Promise<void> {
+  if (activeScope === userId) {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (serverSyncTimer !== null) {
+      clearTimeout(serverSyncTimer);
+      serverSyncTimer = null;
+    }
+    pendingUpserts.clear();
+    pendingDeletes.clear();
+    syncAgain = false;
+    activeScope = null;
+    persistScope(null);
+    const loaded = await loadScope(null);
+    useHistoryStore.setState({
+      sessions: loaded.sessions,
+      currentSessionId: loaded.current,
+    });
+  }
+
+  const keys = scopeKeys(userId);
+  if (!storageDisabled) {
+    try {
+      await store.set(keys.sessions, []);
+      await store.set(keys.current, null);
+      await store.set(keys.deleted, []);
+      await store.save();
+    } catch {
+      // 落盘不可用时忽略，内存分区已切换。
     }
   }
 }
@@ -235,7 +440,7 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
     saveTimer = setTimeout(() => {
       saveTimer = null;
       const { sessions, currentSessionId } = get();
-      void writeNow(sessions, currentSessionId);
+      void writeNow(scopeKeys(activeScope), sessions, currentSessionId);
     }, SAVE_DEBOUNCE_MS);
   };
 
@@ -256,29 +461,18 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
     hydrate: async () => {
       if (get().hydrated) return;
 
-      let sessions: Session[] = [];
-      let current: string | null = null;
-      try {
-        const saved = await store.get<Session[]>(KEY_SESSIONS);
-        if (Array.isArray(saved)) sessions = saved;
-        const savedCurrent = await store.get<string | null>(KEY_CURRENT);
-        if (typeof savedCurrent === "string") current = savedCurrent;
-      } catch (error) {
-        storageDisabled = true;
-        console.warn("[history] 读取会话失败，本次运行只在内存保留：", error);
-      }
+      // 有登录令牌时沿用上次的账号分区；否则使用游客分区。
+      const storedScope = readStoredScope();
+      activeScope = getAuthToken() ? storedScope : null;
+      if (activeScope === null) persistScope(null);
 
-      if (sessions.length === 0) sessions = [newSession()];
-      // 旧数据（消息无 `collectionId`）只在内存归一为 `null`（全库），不回写磁盘。
-      sessions = normalizeSessions(sessions);
-      const keep = current !== null && sessions.some((s) => s.id === current);
+      const loaded = await loadScope(activeScope);
       set({
-        sessions,
-        currentSessionId: keep ? current : sessions[0].id,
+        sessions: loaded.sessions,
+        currentSessionId: loaded.current,
         hydrated: true,
       });
-      // 已登录时在后台与服务端对齐（不阻塞首屏）。
-      void syncSessionsWithServer();
+      // 登录态下的同步由 authStore 在拿到用户信息后调用 setHistoryScope 触发。
     },
 
     createSession: () => {
@@ -322,6 +516,9 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
     deleteSession: (id) => {
       const { sessions, currentSessionId } = get();
       const kept = sessions.filter((s) => s.id !== id);
+      // 离线 / 游客也记录删除墓碑，避免重新登录时已删除会话从服务端“复活”。
+      rememberDeleted(id);
+      if (pendingUpserts) pendingUpserts.delete(id);
       queueServerSync(undefined, id);
       if (kept.length === 0) {
         const fresh = newSession();
@@ -368,7 +565,7 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
         saveTimer = null;
       }
       const { sessions, currentSessionId } = get();
-      await writeNow(sessions, currentSessionId);
+      await writeNow(scopeKeys(activeScope), sessions, currentSessionId);
     },
   };
 });

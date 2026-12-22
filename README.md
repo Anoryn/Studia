@@ -76,7 +76,7 @@
 - **单文件 SQLite** `data/studia.db`（WAL）：知识库、账号、学习数据、设置、对话会话同库。
 - **连接**：1 条写连接（串行写）+ 4 条只读连接（`query_only`）。
 - **知识库三层**：`documents`（`(source, collection_id)` 唯一，含 sha256 / size / mime / embedding_dim）→ `chunks`（外键级联删除）→ `chunk_vectors`（sqlite-vec `vec0`，按 `collection_id` 分区，`float[1024]`）。
-- **迁移与备份**：`user_version` 编号迁移（当前 v2）；迁移前备份 `pre-migrate-v*.db`；每次启动生成每日快照（保留 7 份）与每周快照（保留 4 份），手动备份 `manual-*.db` 保留最近 10 份，统一在 `data/backups/`。设置页可在线从快照恢复（先自动留 `pre-restore-*.db`，保留 3 份）或导出到任意位置。
+- **迁移与备份**：`user_version` 编号迁移（当前 v4）；迁移前备份 `pre-migrate-v*.db`；每次启动生成每日快照（保留 7 份）与每周快照（保留 4 份），手动备份 `manual-*.db` 保留最近 10 份，统一在 `data/backups/`。设置页可在线从快照恢复（先自动留 `pre-restore-*.db`，保留 3 份）或导出到任意位置。
 - **数据库路径**：`STUDIA_DB_PATH` 优先；否则 release 用 `exe 同目录/data/studia.db`，debug 用仓库根 `data/studia.db`（一键启动脚本会显式指向 `data/studia.db`）。
 
 ---

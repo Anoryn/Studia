@@ -365,7 +365,7 @@ fn fuse_rrf(
     let mut fused: HashMap<String, (RetrievedChunk, f64)> = HashMap::new();
 
     for (rank, chunk) in vector_chunks.into_iter().enumerate() {
-        let contribution = rrf_contribution(rank);
+        let contribution = rrf_contribution(rank) * VECTOR_WEIGHT;
         fused
             .entry(chunk.id.clone())
             .and_modify(|(_, score)| *score += contribution)
@@ -376,7 +376,7 @@ fn fuse_rrf(
         let Some(chunk) = all_chunks.get(hit.doc_index) else {
             continue;
         };
-        let contribution = rrf_contribution(rank);
+        let contribution = rrf_contribution(rank) * BM25_WEIGHT;
         fused
             .entry(chunk.id.clone())
             .and_modify(|(_, score)| *score += contribution)

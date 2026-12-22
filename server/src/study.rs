@@ -578,7 +578,7 @@ async fn today_tasks(
     let today = db::today_str();
     let items = state.db.with(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT p.id, p.name, p.daily_tasks, c.id, c.status, c.study_duration
+            "SELECT p.id, p.name, p.daily_tasks, c.id, c.status, c.study_duration, c.weak_points, c.remark
              FROM study_plans p
              LEFT JOIN checkin_records c ON c.plan_id = p.id AND c.user_id = p.user_id AND c.date = ?1 AND c.deleted_at IS NULL
              WHERE p.user_id = ?2 AND p.status = 'in_progress' AND p.deleted_at IS NULL AND p.start_date <= ?1 AND p.end_date >= ?1
@@ -589,6 +589,8 @@ async fn today_tasks(
                 let checkin_id: Option<String> = row.get(3)?;
                 let status: Option<String> = row.get(4)?;
                 let duration: Option<i64> = row.get(5)?;
+                let weak_points: Option<String> = row.get(6)?;
+                let remark: Option<String> = row.get(7)?;
                 Ok(json!({
                     "planId": row.get::<_, String>(0)?,
                     "planName": row.get::<_, String>(1)?,
@@ -597,6 +599,8 @@ async fn today_tasks(
                     "checkinId": checkin_id,
                     "status": status,
                     "studyDuration": duration.unwrap_or(0),
+                    "weakPoints": weak_points,
+                    "remark": remark,
                     "date": today,
                 }))
             })?

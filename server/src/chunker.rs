@@ -275,21 +275,40 @@ fn is_numbered_title(line: &str) -> bool {
     }
 }
 
-/// 检查是否为中文章节标题（如 "第一章"、"第二节"）
+/// 检查是否为中文章节标题（如 "第一章"、"第十一章"、"第1章"、"第二十节 极限"）。
 fn is_chinese_chapter_title(line: &str) -> bool {
-    let chinese_numbers = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
-    let suffixes = ["章", "节"];
-    
-    for num in &chinese_numbers {
-        for suffix in &suffixes {
-            let prefix = format!("第{}{}", num, suffix);
-            if line.starts_with(&prefix) && line.len() > prefix.len() {
-                return true;
-            }
-        }
+    let Some(rest) = line.strip_prefix('第') else {
+        return false;
+    };
+    let Some((pos, suffix)) = rest
+        .char_indices()
+        .find(|(_, c)| matches!(*c, '章' | '节' | '篇'))
+    else {
+        return false;
+    };
+    let numeral = &rest[..pos];
+    if numeral.is_empty()
+        || !numeral.chars().all(|c| {
+            matches!(
+                c,
+                '零' | '〇' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千'
+            ) || c.is_ascii_digit()
+        })
+    {
+        return false;
     }
-    
-    false
+    // 标题后缀之后要么结束，要么是分隔符（空格 / 冒号 / 顿号 / 点号 / 括号 / 破折号）；
+    // 排除「第一节课」这类普通正文。
+    let after = &rest[pos + suffix.len_utf8()..];
+    after.is_empty()
+        || after
+            .chars()
+            .next()
+            .map(|c| {
+                c.is_whitespace()
+                    || matches!(c, '：' | ':' | '.' | '、' | '·' | '（' | '(' | '—' | '-')
+            })
+            .unwrap_or(false)
 }
 
 

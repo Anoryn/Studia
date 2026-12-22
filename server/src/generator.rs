@@ -528,14 +528,16 @@ impl Generator {
         let (mut tx, rx) = mpsc::channel::<std::result::Result<ChatStreamEvent, GenerateError>>(32);
 
         // 后台任务把字节流切成 SSE 行并逐条投递；接收端断开即退出。
+        // 网络 chunk 可能在任意字节边界切开 UTF-8 字符，必须先按字节累积，
+        // 等完整的一行（`\n`）到达后再整体解码，不能对每个 chunk 单独做 lossy 解码。
         tokio::spawn(async move {
-            let mut buffer = String::new();
+            let mut buffer: Vec<u8> = Vec::new();
             let mut stats = GenerationStats::default();
             let mut done_sent = false;
 
             while let Some(item) = bytes.next().await {
                 match item {
-                    Ok(chunk) => buffer.push_str(&String::from_utf8_lossy(&chunk[..])),
+                    Ok(chunk) => buffer.extend_from_slice(&chunk),
                     Err(error) => {
                         let _ = tx
                             .send(Err(GenerateError::Upstream(anyhow::anyhow!(
@@ -546,8 +548,9 @@ impl Generator {
                     }
                 }
 
-                while let Some(position) = buffer.find('\n') {
-                    let line: String = buffer.drain(..=position).collect();
+                while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                    let line_bytes: Vec<u8> = buffer.drain(..=position).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
                     match deliver(line.trim(), &mut stats, &mut done_sent, &mut tx).await {
                         Continue::Yes => {}
                         Continue::Stop => return,
@@ -555,10 +558,14 @@ impl Generator {
                 }
             }
 
-            let tail = buffer.trim().to_string();
-            if !tail.is_empty() {
-                if let Continue::Stop = deliver(&tail, &mut stats, &mut done_sent, &mut tx).await {
-                    return;
+            // 处理流结束时的最后一行（有的服务端最后一行不以换行结尾）。
+            if !buffer.is_empty() {
+                let tail = String::from_utf8_lossy(&buffer);
+                let tail = tail.trim();
+                if !tail.is_empty() {
+                    if let Continue::Stop = deliver(tail, &mut stats, &mut done_sent, &mut tx).await {
+                        return;
+                    }
                 }
             }
 

@@ -212,8 +212,11 @@ async fn restore_backup(
         .await
         .map_err(|error| AppError::internal(anyhow::anyhow!("restore task failed: {error}")))?
         .map_err(AppError::internal)?;
-    // 库内容已被整体替换：让 BM25 缓存失效，下次检索自动重建。
+    // 库内容已被整体替换：让 BM25 缓存失效，下次检索自动重建；
+    // 同时重新加载恢复出来的模型配置，避免运行期继续沿用恢复前的内存配置。
     state.store.invalidate_cache();
+    let restored_config = ModelConfig::from_env_or_saved(load_saved_model_config(&state.db).as_ref());
+    state.configs.replace(restored_config);
     tracing::info!(backup = %label, "database restored from backup snapshot");
     Ok(Json(json!({ "message": "已从备份恢复", "restored": label })))
 }
@@ -448,10 +451,12 @@ async fn update_settings(
         || next.embed.model != current.embed.model
         || next.embed.api_key != current.embed.api_key;
     if embed_changed {
-        if let Ok(probe) = crate::embedder::Embedder::with_api_key(
+        // 维度探测单独使用短超时：不可达地址不能把保存请求卡住几分钟。
+        if let Ok(probe) = crate::embedder::Embedder::with_api_key_timeout(
             &next.embed.base_url,
             &next.embed.model,
             &next.embed.api_key,
+            std::time::Duration::from_secs(5),
         ) {
             match probe.embed("dimension probe").await {
                 Ok(vector) if vector.len() != crate::embedder::EMBEDDING_DIM => {
@@ -476,32 +481,39 @@ async fn update_settings(
         }
     }
 
+    // 先完成全部校验，再在同一事务里写入模型配置与学习偏好，最后热替换内存配置。
+    // 否则 study 非法时会返回 400，但模型配置已经被写入并生效。
+    let study_update = match request.study {
+        Some(study) => Some(study.validate()?),
+        None => None,
+    };
     let serialized =
         serde_json::to_string(&next).map_err(|error| AppError::internal(error.into()))?;
+    let serialized_study = study_update
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| AppError::internal(error.into()))?;
     let now = db::now_iso();
     state.db.with(|conn| {
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             rusqlite::params![SETTINGS_KEY_MODEL, serialized, now],
-        )
+        )?;
+        if let Some(study_json) = &serialized_study {
+            tx.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![SETTINGS_KEY_STUDY_PREFS, study_json, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     })?;
 
     state.configs.replace(next);
-
-    // 学习偏好：与模型配置解耦，单独一个 key，互不覆盖。
-    if let Some(study) = request.study {
-        let study = study.validate()?;
-        let serialized =
-            serde_json::to_string(&study).map_err(|error| AppError::internal(error.into()))?;
-        state.db.with(|conn| {
-            conn.execute(
-                "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                rusqlite::params![SETTINGS_KEY_STUDY_PREFS, serialized, db::now_iso()],
-            )
-        })?;
-    }
     tracing::info!("settings updated and persisted to app_settings");
 
     Ok(Json(settings_payload(&state)))

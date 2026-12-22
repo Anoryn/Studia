@@ -255,7 +255,7 @@ pub async fn ingest(
     let targets = if is_directory {
         collect_supported_files(&path)?
     } else {
-        vec![path.clone()]
+        vec![(path.clone(), default_source(&path))]
     };
 
     if targets.is_empty() {
@@ -272,8 +272,8 @@ pub async fn ingest(
     let mut failed_files: Vec<FailedFile> = Vec::new();
     let mut completed: Vec<String> = Vec::new();
 
-    for target in &targets {
-        match ingest_file(&state, target, &collection_id, &NO_HOOKS).await {
+    for (target, target_source) in &targets {
+        match ingest_file(&state, target, target_source, &collection_id, &NO_HOOKS).await {
             Ok(FileResult::Success(outcome)) => {
                 total += outcome.summary.chunks;
                 replaced |= outcome.replaced;
@@ -375,6 +375,7 @@ fn ingest_env_error(
 async fn ingest_file(
     state: &AppState,
     path: &Path,
+    source: &str,
     collection_id: &str,
     hooks: &IngestHooks<'_>,
 ) -> Result<FileResult, IngestError> {
@@ -383,24 +384,15 @@ async fn ingest_file(
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("<none>");
-        let source = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unknown")
-            .to_string();
         IngestError::FileError {
-            source,
+            source: source.to_string(),
             error: format!(
                 "unsupported file extension `.{extension}`: only .md, .txt, .pdf, .docx, .pptx, .xlsx, and images (.png/.jpg/.jpeg/.webp) are supported"
             ),
         }
     })?;
 
-    let source = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let source = source.to_string();
 
     let source_stem = path
         .file_stem()
@@ -758,7 +750,7 @@ pub async fn start_ingest_job(
     let targets = if is_directory {
         collect_supported_files(&path)?
     } else {
-        vec![path.clone()]
+        vec![(path.clone(), default_source(&path))]
     };
     if targets.is_empty() {
         return Err(AppError::bad_request(format!(
@@ -850,7 +842,7 @@ fn app_error_text(error: &AppError) -> String {
 async fn run_ingest_job(
     state: AppState,
     job: Arc<IngestJob>,
-    targets: Vec<PathBuf>,
+    targets: Vec<(PathBuf, String)>,
     collection_id: String,
     is_directory: bool,
     root: PathBuf,
@@ -862,19 +854,15 @@ async fn run_ingest_job(
     let mut failed_files: Vec<FailedFile> = Vec::new();
     let mut completed: Vec<String> = Vec::new();
 
-    for (index, target) in targets.iter().enumerate() {
+    for (index, (target, target_source)) in targets.iter().enumerate() {
         if job.cancel.load(Ordering::Relaxed) {
             finish_job_cancelled(&job);
             return;
         }
 
-        let file_name = target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let display_name = target_source.clone();
         job.update(|view| {
-            view.current_file = Some(file_name.clone());
+            view.current_file = Some(display_name.clone());
             view.current_chunk = 0;
             view.current_chunks = 0;
         });
@@ -890,7 +878,7 @@ async fn run_ingest_job(
             on_chunk: Some(&on_chunk),
         };
 
-        match ingest_file(&state, target, &collection_id, &hooks).await {
+        match ingest_file(&state, target, target_source, &collection_id, &hooks).await {
             Ok(FileResult::Success(outcome)) => {
                 total += outcome.summary.chunks;
                 if let Some(warning) = outcome.warning {
@@ -1527,7 +1515,16 @@ pub async fn reindex_vectors(
     })))
 }
 
-fn collect_supported_files(directory: &Path) -> Result<Vec<PathBuf>, AppError> {
+/// 单个文件的默认 `source`：文件名。
+fn default_source(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// 目录摄入时返回 `(绝对路径, 相对目录的 source)`；相对路径保证不同子目录下的同名文件不会互相覆盖。
+fn collect_supported_files(directory: &Path) -> Result<Vec<(PathBuf, String)>, AppError> {
     let mut files = Vec::new();
 
     for entry in WalkDir::new(directory)
@@ -1543,7 +1540,12 @@ fn collect_supported_files(directory: &Path) -> Result<Vec<PathBuf>, AppError> {
         }
 
         if DocKind::from_path(entry.path()).is_some() {
-            files.push(entry.into_path());
+            let relative = entry
+                .path()
+                .strip_prefix(directory)
+                .unwrap_or_else(|_| entry.path());
+            let source = relative.to_string_lossy().replace('\\', "/");
+            files.push((entry.into_path(), source));
         }
     }
 
