@@ -4,7 +4,6 @@ import {
   IconBooks,
   IconCalendarCheck,
   IconChevronRight,
-  IconDownload,
   IconHistory,
   IconKeyboard,
   IconLayoutDashboard,
@@ -29,7 +28,6 @@ import { globalSearch, listMessages, type SearchResultItem } from "../../lib/stu
 import { useAuthStore } from "../../stores/authStore";
 import { useUiStore } from "../../stores/uiStore";
 import BrandMark from "../BrandMark";
-import UpdateDialog from "../UpdateDialog";
 
 interface NavItemDef {
   to: string;
@@ -88,7 +86,6 @@ export default function Sidebar() {
   const user = useAuthStore((state) => state.user);
   const logout = useAuthStore((state) => state.logout);
   const [unread, setUnread] = useState(0);
-  const [updateOpen, setUpdateOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   // 跨模块全局搜索（知识库 / 错题 / 复习 / 计划 / 消息 / 对话）。
   const [searchOpen, setSearchOpen] = useState(false);
@@ -314,20 +311,6 @@ export default function Sidebar() {
           </button>,
         )}
 
-        {withTip(
-          "检查更新",
-          <button
-            type="button"
-            className="ls-side-item"
-            onClick={() => setUpdateOpen(true)}
-          >
-            <span className="ls-side-icon">
-              <IconDownload size={17} stroke={1.8} />
-            </span>
-            <span className="ls-side-text">检查更新</span>
-          </button>,
-        )}
-
         <div className="ls-side-user-wrap">
           <Menu position="top-start" offset={8} width={208} radius="md" shadow="md" withArrow>
             <Menu.Target>
@@ -410,8 +393,6 @@ export default function Sidebar() {
         </div>
       </div>
     </aside>
-
-    <UpdateDialog opened={updateOpen} onClose={() => setUpdateOpen(false)} />
 
     <Modal
       opened={searchOpen}

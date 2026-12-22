@@ -4,8 +4,11 @@ import {
   IconCheck,
   IconDownload,
   IconRefresh,
+  IconSparkles,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { UPDATE_ANNOUNCEMENTS } from "../lib/changelog";
+import { parseReleaseNotes } from "../lib/releaseNotes";
 import {
   checkForUpdate,
   installPendingUpdate,
@@ -26,7 +29,26 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 全局检查更新弹窗：由侧栏公共按钮打开，检查 GitHub Releases 并安装新版本。 */
+function Notes({ markdown }: { markdown: string }) {
+  const sections = useMemo(() => parseReleaseNotes(markdown), [markdown]);
+  if (sections.length === 0) return null;
+  return (
+    <div className="ls-release-notes">
+      {sections.map((section) => (
+        <section key={section.title} className="ls-release-section">
+          <div className="ls-release-section-title">{section.title}</div>
+          <ul className="ls-release-list">
+            {section.items.map((item, index) => (
+              <li key={`${section.title}-${index}`}>{item}</li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/** 检查更新弹窗：先看「这一版改了什么」，再决定是否下载安装。 */
 export default function UpdateDialog({
   opened,
   onClose,
@@ -62,11 +84,7 @@ export default function UpdateDialog({
     setState({ status: "checking" });
     try {
       const info = await checkForUpdate();
-      if (info) {
-        setState({ status: "available", info });
-      } else {
-        setState({ status: "uptodate" });
-      }
+      setState(info ? { status: "available", info } : { status: "uptodate" });
     } catch (error) {
       setState({ status: "error", message: describe(error) });
     }
@@ -85,11 +103,7 @@ export default function UpdateDialog({
       try {
         const info = await checkForUpdate();
         if (cancelled) return;
-        if (info) {
-          setState({ status: "available", info });
-        } else {
-          setState({ status: "uptodate" });
-        }
+        setState(info ? { status: "available", info } : { status: "uptodate" });
       } catch (error) {
         if (!cancelled) setState({ status: "error", message: describe(error) });
       }
@@ -115,6 +129,10 @@ export default function UpdateDialog({
   };
 
   const installing = state.status === "installing";
+  const latestLocal = UPDATE_ANNOUNCEMENTS[0];
+  const fallbackNotes = latestLocal
+    ? `## ${latestLocal.title}\n${latestLocal.summary}\n${latestLocal.highlights.map((item) => `- ${item}`).join("\n")}`
+    : "";
 
   return (
     <Modal
@@ -122,38 +140,30 @@ export default function UpdateDialog({
       onClose={() => {
         if (!installing) onClose();
       }}
-      title="检查更新"
+      title="软件更新"
       centered
-      size="md"
+      size="lg"
+      classNames={{ content: "ls-update-dialog", header: "ls-update-dialog-header" }}
     >
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            padding: "10px 12px",
-            borderRadius: 10,
-            background: "var(--surface-2, rgba(127,127,127,0.06))",
-            fontSize: 13,
-          }}
-        >
-          <span className="ls-muted">当前版本</span>
-          <strong style={{ color: "var(--ink)" }}>v{version ?? "—"}</strong>
+      <div className="ls-update-body">
+        <div className="ls-update-version-row">
+          <div>
+            <div className="ls-update-version-label">当前版本</div>
+            <div className="ls-update-version-value">Studia v{version ?? "—"}</div>
+          </div>
+          {state.status === "available" && (
+            <span className="ls-update-badge">
+              <IconSparkles size={13} stroke={2} />
+              新版本 v{state.info.version}
+            </span>
+          )}
         </div>
 
         {state.status === "checking" && (
-          <div className="ls-muted" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <IconRefresh size={15} stroke={1.9} />
-            正在连接 GitHub 检查最新版本…
+          <div className="ls-update-checking">
+            <IconRefresh size={16} stroke={1.9} className="ls-update-spin" />
+            正在获取最新版本信息…
           </div>
-        )}
-
-        {state.status === "uptodate" && (
-          <Alert color="green" variant="light" icon={<IconCheck size={16} />}>
-            当前已是最新版本{version ? ` v${version}` : ""}。
-          </Alert>
         )}
 
         {state.status === "error" && (
@@ -174,33 +184,20 @@ export default function UpdateDialog({
 
         {state.status === "available" && (
           <>
-            <Alert color="blue" variant="light" icon={<IconDownload size={16} />}>
-              <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                发现新版本 v{state.info.version}
+            <div className="ls-update-release-head">
+              <div className="ls-update-release-title">v{state.info.version} 更新内容</div>
+              <div className="ls-update-release-sub">
+                当前 v{state.info.currentVersion}
+                {state.info.date ? ` · 发布于 ${state.info.date.slice(0, 10)}` : ""}
               </div>
-              <div className="ls-muted" style={{ fontSize: 12, marginTop: 2 }}>
-                当前版本 v{state.info.currentVersion}
-              </div>
-              {state.info.body && (
-                <div
-                  style={{
-                    marginTop: 8,
-                    fontSize: 12.5,
-                    lineHeight: 1.6,
-                    whiteSpace: "pre-wrap",
-                    maxHeight: 160,
-                    overflow: "auto",
-                  }}
-                >
-                  {state.info.body}
-                </div>
-              )}
-            </Alert>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            </div>
+            <Notes markdown={state.info.body?.trim() ? state.info.body : fallbackNotes} />
+            <div className="ls-update-actions">
               <Button variant="default" size="sm" onClick={onClose}>
-                稍后
+                稍后再说
               </Button>
               <Button
+                radius="xl"
                 size="sm"
                 leftSection={<IconDownload size={14} stroke={1.9} />}
                 onClick={() => void install(state.info)}
@@ -213,15 +210,16 @@ export default function UpdateDialog({
 
         {state.status === "installing" && (
           <>
-            <div style={{ fontSize: 13, color: "var(--ink)" }}>
-              {state.progress.phase === "downloading" &&
-                (state.progress.percent !== undefined
-                  ? `正在下载 v${state.info.version}：${state.progress.percent}%`
-                  : `正在下载 v${state.info.version}…`)}
-              {state.progress.phase === "installing" &&
-                `v${state.info.version} 下载完成，正在安装，应用即将自动重启…`}
-              {state.progress.phase === "done" &&
-                `v${state.info.version} 已安装，正在重启应用…`}
+            <div className="ls-update-release-head">
+              <div className="ls-update-release-title">正在更新到 v{state.info.version}</div>
+              <div className="ls-update-release-sub">
+                {state.progress.phase === "downloading" &&
+                  (state.progress.percent !== undefined
+                    ? `已下载 ${state.progress.percent}%`
+                    : "正在下载安装包…")}
+                {state.progress.phase === "installing" && "下载完成，正在安装，应用即将自动重启…"}
+                {state.progress.phase === "done" && "安装完成，正在重启应用…"}
+              </div>
             </div>
             <Progress
               value={state.progress.percent ?? 100}
@@ -229,14 +227,39 @@ export default function UpdateDialog({
               size="sm"
               radius="xl"
             />
-            <div className="ls-muted" style={{ fontSize: 12 }}>
-              下载期间请保持网络畅通，安装时应用会自动退出并重新打开，请不要手动关闭窗口。
+            <div className="ls-update-hint">
+              安装时应用会自动退出并重新打开，请保持网络畅通，不要手动关闭窗口。
             </div>
+          </>
+        )}
+
+        {state.status === "uptodate" && (
+          <>
+            <Alert
+              color="green"
+              variant="light"
+              icon={<IconCheck size={16} />}
+              className="ls-update-ok"
+            >
+              当前已是最新版本{version ? ` v${version}` : ""}。
+            </Alert>
+            {latestLocal && (
+              <>
+                <div className="ls-update-release-head">
+                  <div className="ls-update-release-title">
+                    最近更新 · v{latestLocal.version} {latestLocal.title}
+                  </div>
+                  <div className="ls-update-release-sub">{latestLocal.summary}</div>
+                </div>
+                <Notes markdown={fallbackNotes} />
+              </>
+            )}
           </>
         )}
 
         {state.status === "idle" && (
           <Button
+            radius="xl"
             size="sm"
             leftSection={<IconRefresh size={14} stroke={1.9} />}
             onClick={() => void runCheck()}
@@ -246,9 +269,7 @@ export default function UpdateDialog({
         )}
 
         {!supported && (
-          <div className="ls-muted" style={{ fontSize: 12 }}>
-            浏览器预览不提供应用内更新，请安装桌面版后使用。
-          </div>
+          <div className="ls-update-hint">浏览器预览不提供应用内更新，请安装桌面版后使用。</div>
         )}
       </div>
     </Modal>

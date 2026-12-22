@@ -54,7 +54,7 @@ export default function App() {
         notifications.show({
           id: "studia-update-available",
           title: "发现新版本",
-          message: `Studia v${update.version} 已发布，前往「设置 → 关于」下载更新。`,
+          message: `Studia v${update.version} 已发布，前往「设置 → 关于与更新」查看更新内容。`,
           color: "blue",
           autoClose: 10000,
         });

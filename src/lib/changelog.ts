@@ -13,6 +13,18 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.2",
+    date: "2026-12-22",
+    title: "更新说明更清楚",
+    summary: "设置页进一步精简，检查更新会先展示这一版的改动，再决定是否安装。",
+    highlights: [
+      "设置页改为左侧分类导航、右侧分组卡片，设置项左右排布更好找",
+      "检查更新弹窗按「新增 / 改进 / 修复」展示版本说明，不再是一段自动生成的模板",
+      "更新说明随版本提交整理，与 GitHub Release 保持同步",
+      "移除侧边栏重复的检查更新入口，统一放在「设置 → 关于与更新」",
+    ],
+  },
+  {
     version: "1.0.1",
     date: "2026-12-22",
     title: "设置中心全新改版",

@@ -37,6 +37,25 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
           Copy-Item -LiteralPath target/release/server.exe -Destination src-tauri/binaries/server-x86_64-pc-windows-msvc.exe -Force
 
+      - name: Load release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json).version
+          $file = "release-notes/v$version.md"
+          if (-not (Test-Path -LiteralPath $file)) {
+            node scripts/release-notes.mjs
+          }
+          if (-not (Test-Path -LiteralPath $file)) {
+            throw "缺少发布说明：$file。请运行 npm run release:notes 生成并整理后提交。"
+          }
+          $body = Get-Content -Raw -Encoding UTF8 -LiteralPath $file
+          $delimiter = "STUDIA_NOTES_" + [guid]::NewGuid().ToString("N")
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "body<<$delimiter" -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $body -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $delimiter -Encoding utf8
+          Write-Host "Loaded release notes from $file"
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -46,11 +65,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Studia v__VERSION__"
-          releaseBody: |
-            Studia v__VERSION__ 自动构建发布。
-
-            Windows 安装包：`Studia___VERSION___x64-setup.exe`。
-            已安装旧版本的用户可在应用内「设置 → 关于 → 检查更新」自动升级。
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

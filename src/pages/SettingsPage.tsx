@@ -36,6 +36,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
 import { SkeletonCard } from "../components/Skeleton";
+import UpdateDialog from "../components/UpdateDialog";
 import {
   getServicesStatus,
   getSettings,
@@ -57,27 +58,13 @@ import {
 import { ACCENT_OPTIONS, useAccentStore } from "../lib/accent";
 import { UPDATE_ANNOUNCEMENTS } from "../lib/changelog";
 import { request } from "../lib/http";
-import {
-  checkForUpdate,
-  installPendingUpdate,
-  isUpdaterSupported,
-  type AvailableUpdate,
-  type UpdateProgress,
-} from "../lib/updater";
 import { useAuthStore } from "../stores/authStore";
 import { selectTopK, useSettingsStore } from "../stores/settingsStore";
 import { TOP_K_MAX, TOP_K_MIN } from "../types/settings";
+import "../styles/settings.css";
 
 type RoleKey = "chat" | "embed" | "rerank";
 type TabKey = "model" | "general" | "data" | "account" | "about";
-
-type UpdateState =
-  | { status: "idle" }
-  | { status: "checking" }
-  | { status: "uptodate" }
-  | { status: "available"; info: AvailableUpdate }
-  | { status: "installing"; info: AvailableUpdate; progress: UpdateProgress }
-  | { status: "error"; message: string };
 
 interface RoleForm {
   baseUrl: string;
@@ -155,12 +142,12 @@ function SectionCard({
   );
 }
 
-const TABS: { key: TabKey; label: string; desc: string; icon: typeof IconSparkles }[] = [
-  { key: "model", label: "模型与 API", desc: "服务地址与密钥", icon: IconSparkles },
-  { key: "general", label: "通用", desc: "检索、提醒与外观", icon: IconSun },
-  { key: "data", label: "数据与备份", desc: "快照与恢复", icon: IconDatabase },
-  { key: "account", label: "账号与安全", desc: "资料、密码与注销", icon: IconUser },
-  { key: "about", label: "关于与更新", desc: "版本、公告与更新", icon: IconInfoCircle },
+const TABS: { key: TabKey; label: string; icon: typeof IconSparkles }[] = [
+  { key: "model", label: "模型与 API", icon: IconSparkles },
+  { key: "general", label: "通用", icon: IconSun },
+  { key: "data", label: "数据与备份", icon: IconDatabase },
+  { key: "account", label: "账号与安全", icon: IconUser },
+  { key: "about", label: "关于与更新", icon: IconInfoCircle },
 ];
 
 /** 设置中心：模型服务 / 通用 / 数据 / 账号 / 关于与更新。tab 写入 URL（?tab=model|general|data|account|about）。 */
@@ -194,8 +181,7 @@ export default function SettingsPage() {
   const [services, setServices] = useState<ServicesStatus | null>(null);
   const [servicesLoading, setServicesLoading] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
-  const [updateState, setUpdateState] = useState<UpdateState>({ status: "idle" });
-  const updaterSupported = isUpdaterSupported();
+  const [updateOpen, setUpdateOpen] = useState(false);
 
   interface BackupItem {
     name: string;
@@ -536,35 +522,6 @@ export default function SettingsPage() {
     };
   }, []);
 
-  const handleCheckUpdate = async () => {
-    if (!updaterSupported) {
-      setUpdateState({ status: "error", message: "仅 Tauri 桌面应用支持应用内更新" });
-      return;
-    }
-    setUpdateState({ status: "checking" });
-    try {
-      const info = await checkForUpdate();
-      setUpdateState(info ? { status: "available", info } : { status: "uptodate" });
-    } catch (error) {
-      setUpdateState({ status: "error", message: describe(error) });
-    }
-  };
-
-  const handleInstallUpdate = async (info: AvailableUpdate) => {
-    setUpdateState({
-      status: "installing",
-      info,
-      progress: { phase: "downloading", downloaded: 0 },
-    });
-    try {
-      await installPendingUpdate((progress) => {
-        setUpdateState({ status: "installing", info, progress });
-      });
-    } catch (error) {
-      setUpdateState({ status: "error", message: describe(error) });
-    }
-  };
-
   const dirty = useMemo(() => {
     if (!settings) return false;
     return ROLE_META.some(({ key }) => {
@@ -658,7 +615,8 @@ export default function SettingsPage() {
   return (
     <PageShell
       title="设置"
-      description="模型与外部 API、检索、外观和关于；保存后立即生效"
+      description="模型服务、使用偏好、数据与账号"
+      maxWidth={1080}
       actions={
         <Tooltip label="重新检测模型服务">
           <ActionIcon
@@ -694,46 +652,10 @@ export default function SettingsPage() {
 
       {settings && (
         <>
-          {/* 服务状态横幅 */}
-          <div className="ls-settings-banner" data-ok={allReachable}>
-            <span
-              className="ls-soft"
-              data-tone={allReachable ? "green" : "orange"}
-              style={{ width: 38, height: 38 }}
-            >
-              {allReachable ? <IconCheck size={19} stroke={2.4} /> : <IconAlertCircle size={19} />}
-            </span>
-            <div className="ls-settings-banner-main">
-              <div className="ls-settings-banner-title">
-                {allReachable
-                  ? "模型服务一切正常"
-                  : services
-                    ? "有模型服务未连接"
-                    : "正在检测模型服务…"}
-              </div>
-              <div className="ls-settings-banner-sub">
-                {allReachable
-                  ? "对话、嵌入、重排三类服务均已就绪，知识库与 AI 功能可以直接使用"
-                  : "可在「模型与 API」里修改服务地址，或改用任意外部 OpenAI 兼容 API"}
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-              {ROLE_META.map(({ key, label }) => {
-                const reachable = serviceFor(key)?.reachable ?? false;
-                return (
-                  <span key={key} className="ls-status" data-tone={reachable ? "green" : "orange"}>
-                    <StatusDot ok={reachable} />
-                    {label}
-                  </span>
-                );
-              })}
-            </div>
-          </div>
-
           {/* 左侧分区导航 + 右侧内容（设置中心重构） */}
           <div className="ls-settings-layout">
             <aside className="ls-settings-nav" role="tablist" aria-label="设置分区">
-              {TABS.map(({ key, label, desc, icon: Icon }) => (
+              {TABS.map(({ key, label, icon: Icon }) => (
                 <button
                   key={key}
                   type="button"
@@ -745,10 +667,7 @@ export default function SettingsPage() {
                   <span className="ls-settings-nav-icon">
                     <Icon size={16} stroke={1.8} />
                   </span>
-                  <span className="ls-settings-nav-text">
-                    <span className="ls-settings-nav-label">{label}</span>
-                    <span className="ls-settings-nav-desc">{desc}</span>
-                  </span>
+                  <span className="ls-settings-nav-label">{label}</span>
                 </button>
               ))}
             </aside>
@@ -758,6 +677,42 @@ export default function SettingsPage() {
           {/* ============ 模型与 API ============ */}
           {tab === "model" && (
             <>
+              {/* 模型服务状态摘要（只在本页显示，避免在其他设置分区占位） */}
+              <div className="ls-settings-banner" data-ok={allReachable}>
+                <span
+                  className="ls-soft"
+                  data-tone={allReachable ? "green" : "orange"}
+                  style={{ width: 36, height: 36 }}
+                >
+                  {allReachable ? <IconCheck size={18} stroke={2.4} /> : <IconAlertCircle size={18} />}
+                </span>
+                <div className="ls-settings-banner-main">
+                  <div className="ls-settings-banner-title">
+                    {allReachable
+                      ? "模型服务一切正常"
+                      : services
+                        ? "有模型服务未连接"
+                        : "正在检测模型服务…"}
+                  </div>
+                  <div className="ls-settings-banner-sub">
+                    {allReachable
+                      ? "对话、嵌入、重排三类服务均已就绪"
+                      : "可在下方修改服务地址，或改用任意外部 OpenAI 兼容 API"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  {ROLE_META.map(({ key, label }) => {
+                    const reachable = serviceFor(key)?.reachable ?? false;
+                    return (
+                      <span key={key} className="ls-status" data-tone={reachable ? "green" : "orange"}>
+                        <StatusDot ok={reachable} />
+                        {label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
               {!token && (
                 <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -932,103 +887,138 @@ export default function SettingsPage() {
           {tab === "general" && (
             <>
               <SectionCard title="检索设置" subtitle="仅保存在本机，对下一条消息立即生效">
-                <div style={{ display: "flex", alignItems: "flex-end", gap: 12 }}>
-                  <NumberInput
-                    label="引用条数上限（topK）"
-                    description={`每次问答送入模型的引用片段数，${TOP_K_MIN}–${TOP_K_MAX}`}
-                    value={topK}
-                    min={TOP_K_MIN}
-                    max={TOP_K_MAX}
-                    step={1}
-                    allowDecimal={false}
-                    allowNegative={false}
-                    clampBehavior="strict"
-                    w={220}
-                    onChange={(value) => {
-                      if (value === "") return;
-                      const next = typeof value === "number" ? value : Number(value);
-                      if (!Number.isFinite(next)) return;
-                      setTopK(next);
-                      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "已保存" });
-                    }}
-                  />
-                  <Button
-                    variant="subtle"
-                    size="sm"
-                    onClick={() => {
-                      resetTopK();
-                      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "已恢复默认" });
-                    }}
-                  >
-                    恢复默认
-                  </Button>
+                <div className="ls-setting-row">
+                  <div className="ls-setting-row-main">
+                    <div className="ls-setting-row-title">引用条数上限（topK）</div>
+                    <div className="ls-setting-row-desc">
+                      每次问答送入模型的引用片段数，范围 {TOP_K_MIN}–{TOP_K_MAX}
+                    </div>
+                  </div>
+                  <div className="ls-setting-row-control">
+                    <NumberInput
+                      value={topK}
+                      min={TOP_K_MIN}
+                      max={TOP_K_MAX}
+                      step={1}
+                      allowDecimal={false}
+                      allowNegative={false}
+                      clampBehavior="strict"
+                      w={130}
+                      onChange={(value) => {
+                        if (value === "") return;
+                        const next = typeof value === "number" ? value : Number(value);
+                        if (!Number.isFinite(next)) return;
+                        setTopK(next);
+                        notifications.show({ id: SAVED_NOTIFICATION_ID, message: "已保存" });
+                      }}
+                    />
+                    <Button
+                      variant="subtle"
+                      size="sm"
+                      onClick={() => {
+                        resetTopK();
+                        notifications.show({ id: SAVED_NOTIFICATION_ID, message: "已恢复默认" });
+                      }}
+                    >
+                      恢复默认
+                    </Button>
+                  </div>
                 </div>
               </SectionCard>
 
               <SectionCard
                 title="学习提醒与专注"
-                subtitle="控制学习提醒的生成时机与打卡页默认专注时长（保存在本机后端的设置里）"
+                subtitle="控制学习提醒的生成时机与打卡页默认专注时长"
               >
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
-                  <Switch
-                    label="开启学习提醒"
-                    description="逾期任务、复习、打卡与计划到期提醒"
-                    checked={studyEnabled}
-                    onChange={(event) => setStudyEnabled(event.currentTarget.checked)}
-                    disabled={!token}
-                  />
-                  <TextInput
-                    label="每日提醒时间"
-                    placeholder="20:00"
-                    description="到点后才生成每日类提醒（HH:MM）"
-                    maxLength={5}
-                    value={reminderTime}
-                    onChange={(event) => setReminderTime(event.currentTarget.value)}
-                    disabled={!token}
-                    w={170}
-                  />
-                  <NumberInput
-                    label="默认专注时长（分钟）"
-                    description="5–240，打卡页默认值"
-                    min={5}
-                    max={240}
-                    step={5}
-                    allowDecimal={false}
-                    value={focusMinutes}
-                    onChange={(value) => {
-                      const next = typeof value === "number" ? value : Number(value);
-                      if (Number.isFinite(next)) setFocusMinutes(next);
-                    }}
-                    disabled={!token}
-                    w={200}
-                  />
-                  <Button
-                    variant="light"
-                    size="sm"
-                    loading={savingStudy}
-                    disabled={!token || !studyDirty}
-                    onClick={() => void saveStudy()}
-                  >
-                    保存偏好
-                  </Button>
+                <div className="ls-setting-row">
+                  <div className="ls-setting-row-main">
+                    <div className="ls-setting-row-title">学习提醒</div>
+                    <div className="ls-setting-row-desc">逾期任务、复习、打卡与计划到期时提醒</div>
+                  </div>
+                  <div className="ls-setting-row-control">
+                    <Switch
+                      aria-label="开启学习提醒"
+                      checked={studyEnabled}
+                      onChange={(event) => setStudyEnabled(event.currentTarget.checked)}
+                      disabled={!token}
+                    />
+                  </div>
                 </div>
+                <div className="ls-setting-row">
+                  <div className="ls-setting-row-main">
+                    <div className="ls-setting-row-title">每日提醒时间</div>
+                    <div className="ls-setting-row-desc">到点后才生成每日类提醒（HH:MM）</div>
+                  </div>
+                  <div className="ls-setting-row-control">
+                    <TextInput
+                      placeholder="20:00"
+                      maxLength={5}
+                      value={reminderTime}
+                      onChange={(event) => setReminderTime(event.currentTarget.value)}
+                      disabled={!token}
+                      w={110}
+                    />
+                  </div>
+                </div>
+                <div className="ls-setting-row">
+                  <div className="ls-setting-row-main">
+                    <div className="ls-setting-row-title">默认专注时长</div>
+                    <div className="ls-setting-row-desc">打卡页的默认专注时长（分钟，5–240）</div>
+                  </div>
+                  <div className="ls-setting-row-control">
+                    <NumberInput
+                      min={5}
+                      max={240}
+                      step={5}
+                      allowDecimal={false}
+                      value={focusMinutes}
+                      onChange={(value) => {
+                        const next = typeof value === "number" ? value : Number(value);
+                        if (Number.isFinite(next)) setFocusMinutes(next);
+                      }}
+                      disabled={!token}
+                      w={130}
+                    />
+                  </div>
+                </div>
+                {studyDirty && (
+                  <div className="ls-setting-actions">
+                    <Button
+                      radius="xl"
+                      size="sm"
+                      px={16}
+                      loading={savingStudy}
+                      disabled={!token}
+                      onClick={() => void saveStudy()}
+                    >
+                      保存偏好
+                    </Button>
+                  </div>
+                )}
               </SectionCard>
 
               <SectionCard
                 title="启动与常驻"
-                subtitle="关闭主窗口后会缩到系统托盘继续运行（提醒以系统通知弹出）；右键托盘图标选「退出 Studia」可彻底退出"
+                subtitle="关闭主窗口后会缩到系统托盘继续运行；右键托盘图标选「退出 Studia」可彻底退出"
               >
-                <Switch
-                  label="开机自动启动"
-                  description={
-                    autostart?.supported === false
-                      ? "当前系统不支持开机自启（仅 Windows）"
-                      : "登录 Windows 后自动启动 Studia 并驻留托盘"
-                  }
-                  checked={Boolean(autostart?.enabled)}
-                  disabled={!token || savingAutostart || autostart?.supported === false}
-                  onChange={(event) => void toggleAutostart(event.currentTarget.checked)}
-                />
+                <div className="ls-setting-row">
+                  <div className="ls-setting-row-main">
+                    <div className="ls-setting-row-title">开机自动启动</div>
+                    <div className="ls-setting-row-desc">
+                      {autostart?.supported === false
+                        ? "当前系统不支持开机自启（仅 Windows）"
+                        : "登录 Windows 后自动启动 Studia 并驻留托盘"}
+                    </div>
+                  </div>
+                  <div className="ls-setting-row-control">
+                    <Switch
+                      aria-label="开机自动启动"
+                      checked={Boolean(autostart?.enabled)}
+                      disabled={!token || savingAutostart || autostart?.supported === false}
+                      onChange={(event) => void toggleAutostart(event.currentTarget.checked)}
+                    />
+                  </div>
+                </div>
               </SectionCard>
 
               <SectionCard title="外观" subtitle="选一个看着舒服的主题，切换立即生效">
@@ -1128,25 +1118,31 @@ export default function SettingsPage() {
                   title="个人资料"
                   subtitle="修改本地账号的显示昵称，侧栏与账号菜单立即更新"
                 >
-                  <div style={{ display: "flex", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}>
+                  <div className="ls-profile-row">
+                    <span className="ls-profile-avatar">
+                      {(nickname.trim() || user?.username || "S").slice(0, 1).toUpperCase()}
+                    </span>
+                    <div className="ls-profile-info">
+                      <div className="ls-profile-name">{nickname.trim() || user?.username || "未命名"}</div>
+                      <div className="ls-profile-sub">登录账号：{user?.username ?? "—"}</div>
+                    </div>
                     <TextInput
-                      label="昵称"
                       placeholder="输入新的昵称"
                       maxLength={24}
                       value={nickname}
                       onChange={(event) => setNickname(event.currentTarget.value)}
-                      w={260}
+                      w={220}
                     />
                     <Button
-                      variant="light"
+                      radius="xl"
                       size="sm"
+                      px={16}
                       loading={savingProfile}
                       disabled={!nickname.trim() || nickname.trim() === (user?.nickname ?? "")}
                       onClick={() => void saveProfile()}
                     >
-                      保存昵称
+                      保存
                     </Button>
-                    <span className="ls-muted">登录账号：{user?.username ?? "—"}</span>
                   </div>
                 </SectionCard>
               )}
@@ -1344,110 +1340,31 @@ export default function SettingsPage() {
           {/* ============ 关于 ============ */}
           {tab === "about" && (
             <>
-              {/* 版本与更新 Hero（参考豆包账号卡片的紧凑布局：左侧品牌信息，右侧胶囊按钮） */}
+              {/* 版本卡片：延续豆包账号行的简洁布局，左侧品牌与版本，右侧胶囊按钮 */}
               <section className="ls-card ls-app-hero">
                 <div className="ls-app-hero-top">
                   <div className="ls-app-hero-brand">
                     <span className="ls-app-hero-logo">
-                      <BrandMark size={38} />
+                      <BrandMark size={40} />
                     </span>
                     <div style={{ minWidth: 0 }}>
                       <div className="ls-app-hero-title">Studia</div>
                       <div className="ls-app-hero-sub">
-                        本地 AI 学习工作台 · 当前版本{" "}
-                        <strong className="ls-num">v{version ?? "—"}</strong>
+                        版本 <strong className="ls-num">v{version ?? "—"}</strong>
+                        <span className="ls-app-hero-dot">·</span>
+                        本地 AI 学习工作台
                       </div>
                     </div>
                   </div>
                   <Button
                     radius="xl"
                     size="sm"
-                    leftSection={
-                      updateState.status === "available" ? (
-                        <IconDownload size={14} stroke={1.9} />
-                      ) : (
-                        <IconRefresh size={14} stroke={1.9} />
-                      )
-                    }
-                    loading={updateState.status === "checking"}
-                    disabled={!updaterSupported || updateState.status === "installing"}
-                    onClick={() => {
-                      if (updateState.status === "available") {
-                        void handleInstallUpdate(updateState.info);
-                      } else {
-                        void handleCheckUpdate();
-                      }
-                    }}
+                    px={18}
+                    leftSection={<IconRefresh size={14} stroke={1.9} />}
+                    onClick={() => setUpdateOpen(true)}
                   >
-                    {updateState.status === "available"
-                      ? `更新到 v${updateState.info.version}`
-                      : updateState.status === "uptodate"
-                        ? "已是最新版本"
-                        : updateState.status === "installing"
-                          ? "正在更新…"
-                          : "检查更新"}
+                    检查更新
                   </Button>
-                </div>
-
-                <div className="ls-app-hero-status">
-                  {updateState.status === "idle" && (
-                    <span className="ls-muted">
-                      更新由 GitHub Releases 托管，无需自购服务器；点击右上角即可检查新版本。
-                    </span>
-                  )}
-                  {updateState.status === "checking" && (
-                    <span className="ls-muted">正在连接 GitHub 检查最新版本…</span>
-                  )}
-                  {updateState.status === "uptodate" && (
-                    <span style={{ color: "var(--ok)" }}>
-                      当前已是最新版本{version ? ` v${version}` : ""}。
-                    </span>
-                  )}
-                  {updateState.status === "error" && (
-                    <span style={{ color: "var(--danger)" }}>
-                      检查或更新失败：{updateState.message}
-                    </span>
-                  )}
-                  {updateState.status === "available" && (
-                    <div>
-                      <div style={{ color: "var(--ink)", fontWeight: 600 }}>
-                        发现新版本 v{updateState.info.version}
-                        <span className="ls-muted" style={{ fontWeight: 400, marginLeft: 8 }}>
-                          当前 v{updateState.info.currentVersion}
-                        </span>
-                      </div>
-                      {updateState.info.body && (
-                        <div
-                          className="ls-muted"
-                          style={{ marginTop: 6, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "auto" }}
-                        >
-                          {updateState.info.body}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {updateState.status === "installing" && (
-                    <div>
-                      <div style={{ color: "var(--ink)" }}>
-                        {updateState.progress.phase === "downloading" &&
-                          (updateState.progress.percent !== undefined
-                            ? `正在下载 v${updateState.info.version}：${updateState.progress.percent}%`
-                            : `正在下载 v${updateState.info.version}…`)}
-                        {updateState.progress.phase === "installing" &&
-                          `v${updateState.info.version} 下载完成，正在安装，应用即将自动重启…`}
-                        {updateState.progress.phase === "done" &&
-                          `v${updateState.info.version} 已安装，正在重启应用…`}
-                      </div>
-                      <div className="ls-muted" style={{ marginTop: 4 }}>
-                        下载期间请保持网络畅通，安装时不要手动关闭应用。
-                      </div>
-                    </div>
-                  )}
-                  {!updaterSupported && (
-                    <div className="ls-muted" style={{ marginTop: 6 }}>
-                      当前在浏览器中运行，应用内自动更新仅在安装后的桌面版可用。
-                    </div>
-                  )}
                 </div>
               </section>
 
@@ -1554,6 +1471,8 @@ export default function SettingsPage() {
           </div>
         </>
       )}
+
+      <UpdateDialog opened={updateOpen} onClose={() => setUpdateOpen(false)} />
 
       <Modal
         opened={restoreTarget !== null}
