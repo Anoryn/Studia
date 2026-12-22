@@ -1,0 +1,30 @@
+[package]
+name = "studia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Studia desktop shell (Tauri 2)"
+
+[lib]
+# Tauri 2 需要 lib 形式以支持移动端入口；桌面端由 src/main.rs 调用。
+name = "studia_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 开启后 Tauri 使用内嵌的 frontendDist（../dist）而不是 devUrl(localhost:1420)。
+# release 发布版必须带这个 feature，否则窗口会去连 localhost:1420 报「拒绝连接」。
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.2", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.3", features = ["tray-icon"] }
+tauri-plugin-store = "2"
+tauri-plugin-notification = "2"
+# 原生「选择文件」对话框（DocumentsPage 的"选择文件"按钮）。
+# 前端对应 `@tauri-apps/plugin-dialog`，权限见 capabilities/default.json 的 `dialog:default`。
+tauri-plugin-dialog = "2"
+# 读取 %APPDATA%\Studia\config.json（modelsDir / llamaExe）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

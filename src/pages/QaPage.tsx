@@ -1,0 +1,392 @@
+import { ActionIcon, Alert, Button, Collapse, Loader, TextInput, Textarea } from "@mantine/core";
+import {
+  IconAlertCircle,
+  IconArrowUp,
+  IconChevronDown,
+  IconChevronUp,
+  IconMessageDots,
+  IconPlayerStop,
+  IconRefresh,
+  IconSparkles,
+  IconTrash,
+} from "@tabler/icons-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import MarkdownBody from "../components/message/MarkdownBody";
+import { aiChatStream, type AiChatStreamHandle } from "../lib/api";
+import { aiChatHistory, type AiChatItem, type ChatCitation } from "../lib/studyApi";
+import type { Citation } from "../types/citation";
+
+interface DisplayMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  knowledgePoint: string | null;
+  citations: ChatCitation[];
+  createdAt: string;
+  pending?: boolean;
+  stopped?: boolean;
+  grounded?: boolean;
+}
+
+function toDisplay(item: AiChatItem): DisplayMessage {
+  return {
+    id: item.id,
+    role: item.role,
+    content: item.content,
+    knowledgePoint: item.knowledgePoint,
+    citations: item.citations ?? [],
+    createdAt: item.createdAt,
+  };
+}
+
+function toCitations(items: ChatCitation[]): Citation[] {
+  return items.map((item) => ({
+    index: item.index,
+    id: item.id,
+    chunk_path: item.chunkPath,
+    source: item.source,
+    rerank_score: item.rerankScore,
+  }));
+}
+
+/** AI 答疑（嵌入 AI 助手页）：提问前先检索本地知识库，回答带引用来源；流式输出、可随时停止。 */
+export default function QaPage() {
+  const [messages, setMessages] = useState<DisplayMessage[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [content, setContent] = useState("");
+  const [knowledgePoint, setKnowledgePoint] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const handleRef = useRef<AiChatStreamHandle | null>(null);
+  const pendingRef = useRef<{ userId: string; assistantId: string; question: string } | null>(null);
+
+  const loadHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    setHistoryError(null);
+    try {
+      const items = await aiChatHistory();
+      setMessages(items.map(toDisplay));
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, sending]);
+
+  // 离开页面时中止进行中的答疑：服务端会停止生成，未完成的回答不落库。
+  useEffect(
+    () => () => {
+      handleRef.current?.abort();
+      handleRef.current = null;
+    },
+    [],
+  );
+
+  const send = () => {
+    const question = content.trim();
+    if (!question || sending) return;
+
+    setSendError(null);
+    setSending(true);
+    setContent("");
+
+    const pendingUserId = `pending-u-${Date.now()}`;
+    const pendingAssistantId = `pending-a-${Date.now()}`;
+    const kp = knowledgePoint.trim() || null;
+    pendingRef.current = { userId: pendingUserId, assistantId: pendingAssistantId, question };
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: pendingUserId,
+        role: "user",
+        content: question,
+        knowledgePoint: kp,
+        citations: [],
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: pendingAssistantId,
+        role: "assistant",
+        content: "",
+        knowledgePoint: kp,
+        citations: [],
+        createdAt: new Date().toISOString(),
+        pending: true,
+      },
+    ]);
+
+    const patchPending = (patch: Partial<DisplayMessage>) => {
+      setMessages((prev) =>
+        prev.map((item) => (item.id === pendingAssistantId ? { ...item, ...patch } : item)),
+      );
+    };
+
+    handleRef.current = aiChatStream(question, kp ?? undefined, {
+      onCitations: (citations) => patchPending({ citations }),
+      onToken: (text) => {
+        setMessages((prev) =>
+          prev.map((item) =>
+            item.id === pendingAssistantId ? { ...item, content: item.content + text } : item,
+          ),
+        );
+      },
+      onDone: (result) => {
+        handleRef.current = null;
+        pendingRef.current = null;
+        setSending(false);
+        setMessages((prev) => [
+          ...prev.filter((item) => item.id !== pendingUserId && item.id !== pendingAssistantId),
+          { ...toDisplay(result.user as AiChatItem), id: `${result.user.id}-u` },
+          {
+            ...toDisplay(result.assistant as AiChatItem),
+            id: `${result.assistant.id}-a`,
+            grounded: result.grounded,
+          },
+        ]);
+      },
+      onError: (message) => {
+        handleRef.current = null;
+        pendingRef.current = null;
+        setSending(false);
+        setSendError(message);
+        setMessages((prev) =>
+          prev.filter((item) => item.id !== pendingUserId && item.id !== pendingAssistantId),
+        );
+        setContent(question);
+      },
+    });
+  };
+
+  const stop = () => {
+    if (!handleRef.current) return;
+    handleRef.current.abort();
+    handleRef.current = null;
+    pendingRef.current = null;
+    setSending(false);
+    // 已输出的部分保留在界面上并注明未保存（服务端不会保存半截回答），刷新历史后消失。
+    setMessages((prev) =>
+      prev.map((item) =>
+        item.pending ? { ...item, pending: false, stopped: true } : item,
+      ),
+    );
+  };
+
+  return (
+    <>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <span className="ls-muted">最近 6 条对话会作为上下文，支持连续追问</span>
+        <div style={{ display: "flex", gap: 2 }}>
+          <Button
+            variant="subtle"
+            size="compact-xs"
+            leftSection={<IconRefresh size={13} stroke={1.9} />}
+            onClick={() => void loadHistory()}
+          >
+            刷新历史
+          </Button>
+          <Button
+            variant="subtle"
+            size="compact-xs"
+            leftSection={<IconTrash size={13} stroke={1.9} />}
+            onClick={() => setMessages([])}
+          >
+            清屏
+          </Button>
+        </div>
+      </div>
+
+      {historyError && (
+        <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
+          读取历史失败：{historyError}
+        </Alert>
+      )}
+
+      {loadingHistory && messages.length === 0 ? (
+        <div style={{ display: "grid", placeItems: "center", padding: 48 }}>
+          <Loader size="sm" />
+        </div>
+      ) : messages.length === 0 ? (
+        <div className="ls-card">
+          <div className="ls-empty" style={{ padding: "44px 16px" }}>
+            <div className="ls-empty-icon">
+              <IconMessageDots size={22} stroke={1.7} />
+            </div>
+            <div className="ls-empty-title">向 AI 助教提问</div>
+            <div style={{ maxWidth: 440 }}>
+              例如「二次型正定矩阵的判定方法」「英语阅读主旨题怎么定位」。系统会先在你的知识库中检索资料，再作答并标注引用编号。
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="ls-qa-list">
+          {messages.map((message) =>
+            message.role === "user" ? (
+              <div key={message.id} className="ls-msg ls-msg-user-row">
+                <div className="ls-bubble-user">
+                  {message.knowledgePoint && (
+                    <div style={{ marginBottom: 4 }}>
+                      <span className="ls-chip" data-tone="brand">
+                        知识点 · {message.knowledgePoint}
+                      </span>
+                    </div>
+                  )}
+                  {message.content}
+                </div>
+              </div>
+            ) : (
+              <div key={message.id} className="ls-msg ls-msg-ai">
+                <div className="ls-ai-avatar" aria-hidden>
+                  <IconSparkles size={15} stroke={1.9} />
+                </div>
+                <div className="ls-ai-main">
+                  {message.grounded === false && (
+                    <div className="ls-muted" style={{ marginBottom: 6 }}>
+                      本次未检索到知识库资料，回答来自通用知识
+                    </div>
+                  )}
+                  {message.pending && message.content === "" ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 4 }}>
+                      <Loader size={14} />
+                      <span style={{ fontSize: 13, color: "var(--ink-2)" }}>
+                        正在检索知识库并思考…
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="ls-body">
+                      <MarkdownBody
+                        content={message.content}
+                        citations={toCitations(message.citations)}
+                        onOpen={() =>
+                          setExpandedId((current) => (current === message.id ? null : message.id))
+                        }
+                      />
+                      {message.pending && (
+                        <div className="ls-muted" style={{ marginTop: 6, fontSize: 12 }}>
+                          正在生成…
+                        </div>
+                      )}
+                      {message.stopped && (
+                        <div className="ls-muted" style={{ marginTop: 6, fontSize: 12 }}>
+                          已停止生成，本次回答未保存（刷新历史后不再显示）
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {message.citations.length > 0 && (
+                    <div style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="ls-act"
+                        data-open={expandedId === message.id}
+                        onClick={() =>
+                          setExpandedId((current) => (current === message.id ? null : message.id))
+                        }
+                      >
+                        参考来源 {message.citations.length}
+                        {expandedId === message.id ? (
+                          <IconChevronUp size={13} stroke={1.9} />
+                        ) : (
+                          <IconChevronDown size={13} stroke={1.9} />
+                        )}
+                      </button>
+                      <Collapse expanded={expandedId === message.id}>
+                        <div className="ls-stack-sm" style={{ marginTop: 8 }}>
+                          {message.citations.map((citation) => (
+                            <div key={citation.id} className="ls-source-card">
+                              <span className="ls-source-num">{citation.index}</span>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="ls-source-text">
+                                  {citation.source} · {citation.chunkPath}
+                                </div>
+                                <div className="ls-source-card-text">{citation.text}</div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </Collapse>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ),
+          )}
+          <div ref={bottomRef} />
+        </div>
+      )}
+
+      {sendError && (
+        <Alert color="red" variant="light" icon={<IconAlertCircle size={16} />}>
+          {sendError}
+        </Alert>
+      )}
+
+      <div className="ls-card ls-qa-composer">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <TextInput
+            aria-label="当前知识点（可选）"
+            placeholder="当前知识点（可选），如：线性代数 · 二次型"
+            value={knowledgePoint}
+            onChange={(event) => setKnowledgePoint(event.currentTarget.value)}
+            style={{ flex: 1, maxWidth: 280 }}
+          />
+        </div>
+        <div className="ls-qa-composer-row">
+          <Textarea
+            style={{ flex: 1 }}
+            autosize
+            minRows={2}
+            maxRows={6}
+            placeholder="输入你的问题，Enter 发送，Shift + Enter 换行"
+            aria-label="答疑输入框"
+            value={content}
+            disabled={sending}
+            onChange={(event) => setContent(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                send();
+              }
+            }}
+          />
+          {sending ? (
+            <ActionIcon
+              size={34}
+              radius={8}
+              variant="light"
+              color="red"
+              aria-label="停止生成"
+              onClick={stop}
+            >
+              <IconPlayerStop size={15} stroke={2.2} />
+            </ActionIcon>
+          ) : (
+            <ActionIcon
+              size={34}
+              radius={8}
+              variant="filled"
+              color="brand"
+              aria-label="发送问题"
+              disabled={!content.trim()}
+              onClick={send}
+            >
+              <IconArrowUp size={16} stroke={2.4} />
+            </ActionIcon>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

@@ -1,0 +1,59 @@
+# ---- Rust / Cargo ----
+/target
+**/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock.bak
+
+# ---- Node / Vite ----
+node_modules/
+**/node_modules/
+/dist
+.vite/
+**/.vite/
+*.tsbuildinfo
+*.local
+
+# ---- 本地工具与 AI 会话产物（不入库）----
+.qoder-credits
+.workbuddy-ai
+.playwright-cli
+
+# ---- 日志与临时产物 ----
+*.log
+.tmp-*
+/.test-tmp/
+/.npm-cache
+# 测试用例运行期创建的临时库目录（store/ingest 测试用，跑完即弃）
+/server/.test-tmp/
+
+# ---- Tauri ----
+/src-tauri/target
+/src-tauri/gen/schemas
+
+# ---- 运行时数据与模型（LanceDB 向量库 / 下载的 ONNX，可重新生成）----
+/data
+data/lancedb/
+data/models/
+
+# ---- Editor / OS ----
+.DS_Store
+Thumbs.db
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# ---- Env ----
+.env
+.env.*
+!.env.example
+
+# ---- 启动器日志与 PID ----
+/logs/
+
+# ---- 构建产物（release exe，可由 一键构建.bat 重新生成）----
+/bin/
+
+# ---- 打包中间产物（sidecar 副本 / NSIS 安装包）----
+/src-tauri/binaries/
+/installer/

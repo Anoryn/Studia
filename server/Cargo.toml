@@ -1,0 +1,37 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+reqwest = { version = "0.12", features = ["json", "stream"] }
+walkdir = "2"
+pdf-extract = "0.7"
+
+# --- 混合检索 ---
+jieba-rs = "0.11"
+# 消费查询结果流需要 TryStreamExt
+futures = "0.3"
+
+# --- 存储与学习平台：单文件 SQLite（切片/向量 + 账号 + 学习数据） ---
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+argon2 = "0.5"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+bytemuck = "1"
+sqlite-vec = "0.1.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# 图片摄入：把本地图片编码成 data URL 交给多模态模型
+base64 = "0.22"
+# 文档内容哈希（documents.sha256，用于去重与完整性记录）
+sha2 = "0.10"

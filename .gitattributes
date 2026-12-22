@@ -1,0 +1,8 @@
+# PDF 是二进制：禁止行尾转换（core.autocrlf=true 时会把 LF 改成 CRLF，
+# 直接破坏 xref 偏移量，clone 下来的 fixture 将无法解析）
+*.pdf binary
+
+# 字体 / 模型等二进制资产
+*.onnx binary
+*.png binary
+*.ico binary
