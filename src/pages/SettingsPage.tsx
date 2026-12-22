@@ -94,6 +94,16 @@ const EMPTY_FORM: FormState = {
 
 const SAVED_NOTIFICATION_ID = "settings-saved";
 
+/** 把内部备份文件名转成用户能看懂的类型，不在界面暴露文件名和目录结构。 */
+function backupLabel(name: string): string {
+  if (name.startsWith("manual-")) return "手动备份";
+  if (name.startsWith("studia-week-")) return "每周自动备份";
+  if (/^studia-\d{8}\.db$/.test(name)) return "每日自动备份";
+  if (name.startsWith("pre-migrate-")) return "版本升级前备份";
+  if (name.startsWith("pre-restore-")) return "恢复前自动备份";
+  return "数据库备份";
+}
+
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -190,7 +200,6 @@ export default function SettingsPage() {
   }
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [showAllBackups, setShowAllBackups] = useState(false);
-  const [backupDir, setBackupDir] = useState<string | null>(null);
   const [backupLoading, setBackupLoading] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [reindexing, setReindexing] = useState(false);
@@ -301,9 +310,8 @@ export default function SettingsPage() {
     if (!token) return;
     setBackupLoading(true);
     try {
-      const data = await request<{ dir: string | null; items: BackupItem[] }>("/api/data/backups");
+      const data = await request<{ items: BackupItem[] }>("/api/data/backups");
       setBackups(data.items);
-      setBackupDir(data.dir);
     } catch {
       // 未登录或后端不可达时保留上一次列表
     } finally {
@@ -377,14 +385,14 @@ export default function SettingsPage() {
     if (!restoreTarget) return;
     setRestoring(true);
     try {
-      const result = await restoreBackup({
+      await restoreBackup({
         ...(restoreTarget.name ? { name: restoreTarget.name } : {}),
         ...(restoreTarget.path ? { path: restoreTarget.path } : {}),
       });
       setRestoreTarget(null);
       notifications.show({
         id: SAVED_NOTIFICATION_ID,
-        message: `${result.message}（${result.restored}），即将刷新页面`,
+        message: "已恢复备份，即将刷新页面",
         color: "green",
         autoClose: 2500,
       });
@@ -403,7 +411,7 @@ export default function SettingsPage() {
       const picked = await open({
         multiple: false,
         directory: false,
-        filters: [{ name: "SQLite 备份", extensions: ["db"] }],
+        filters: [{ name: "备份文件", extensions: ["db"] }],
       });
       if (typeof picked !== "string" || !picked) return;
       const label = picked.split(/[\\/]/).pop() ?? picked;
@@ -420,11 +428,11 @@ export default function SettingsPage() {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const target = await save({
         defaultPath: name,
-        filters: [{ name: "SQLite 备份", extensions: ["db"] }],
+        filters: [{ name: "备份文件", extensions: ["db"] }],
       });
       if (!target) return;
-      const result = await exportBackup(name, target);
-      notifications.show({ message: `已导出到 ${result.path}`, color: "green" });
+      await exportBackup(name, target);
+      notifications.show({ message: "已导出备份文件", color: "green" });
     } catch (err) {
       notifications.show({ message: `导出失败：${describe(err)}`, color: "red" });
     } finally {
@@ -731,7 +739,7 @@ export default function SettingsPage() {
 
               {envLocked.length > 0 && (
                 <Alert color="blue" variant="light" icon={<IconAlertCircle size={16} />}>
-                  启动时检测到环境变量 {envLocked.join("、")}：它们会优先于这里保存的值。
+                  部分模型配置当前由系统环境接管，本页保存的值不会覆盖它们。
                 </Alert>
               )}
 
@@ -1241,7 +1249,7 @@ export default function SettingsPage() {
               {token && (
                 <SectionCard
                   title="数据与备份"
-                  subtitle="知识库、学习记录与账号都在同一个 SQLite 文件里 · 自动保留最近 7 日 + 4 周快照"
+                  subtitle="知识库、学习记录与账号都保存在本机 · 自动保留最近 7 日与 4 周备份"
                   extra={
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <Button
@@ -1264,20 +1272,15 @@ export default function SettingsPage() {
                     </div>
                   }
                 >
-                  {backupDir && (
-                    <div className="ls-muted" style={{ marginBottom: 10, wordBreak: "break-all" }}>
-                      备份目录：{backupDir}
-                    </div>
-                  )}
                   {backupLoading && backups.length === 0 ? (
                     <SkeletonCard lines={2} padding={12} />
                   ) : backups.length === 0 ? (
-                    <div className="ls-muted">还没有备份记录，点击「立即备份」生成第一份快照。</div>
+                    <div className="ls-muted">还没有备份记录，点击「立即备份」生成第一份备份。</div>
                   ) : (
                     <div className="ls-backup-list">
                       {(showAllBackups ? backups : backups.slice(0, 6)).map((item) => (
                         <div key={item.name} className="ls-backup-row">
-                          <span className="ls-backup-name">{item.name}</span>
+                          <span className="ls-backup-name">{backupLabel(item.name)}</span>
                           <span className="ls-muted ls-num">
                             {item.size_bytes >= 1048576
                               ? `${(item.size_bytes / 1048576).toFixed(1)} MB`
@@ -1289,7 +1292,12 @@ export default function SettingsPage() {
                               variant="subtle"
                               size="compact-xs"
                               leftSection={<IconRestore size={12} stroke={1.9} />}
-                              onClick={() => setRestoreTarget({ name: item.name, label: item.name })}
+                              onClick={() =>
+                                setRestoreTarget({
+                                  name: item.name,
+                                  label: `${backupLabel(item.name)}（${item.modified}）`,
+                                })
+                              }
                             >
                               恢复
                             </Button>
@@ -1329,7 +1337,7 @@ export default function SettingsPage() {
                       刷新列表
                     </Button>
                     <span className="ls-muted" style={{ fontSize: 12 }}>
-                      可直接从快照在线恢复（恢复前自动留一份 pre-restore 快照），也可导出到 U 盘等位置保存
+                      可从备份恢复（恢复前会自动保留当前数据），也可导出到 U 盘等位置保存
                     </span>
                   </div>
                 </SectionCard>
@@ -1485,7 +1493,7 @@ export default function SettingsPage() {
         {restoreTarget && (
           <>
             <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />} style={{ marginBottom: 12 }}>
-              将用备份「{restoreTarget.label}」覆盖当前数据库：当前的学习记录、知识库与账号都会被替换。恢复前服务端会自动保存一份当前数据的 pre-restore 快照，可用于回退。
+              将用备份「{restoreTarget.label}」覆盖当前数据：当前的学习记录、知识库与账号都会被替换。恢复前会自动保留一份当前数据，可用于回退。
             </Alert>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <Button variant="default" size="sm" disabled={restoring} onClick={() => setRestoreTarget(null)}>

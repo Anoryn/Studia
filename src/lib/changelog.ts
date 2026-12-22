@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.5",
+    date: "2026-12-22",
+    title: "设置页信息精简",
+    summary: "隐藏设置页中的内部路径和技术细节，备份记录改用更容易理解的名称。",
+    highlights: [
+      "不再显示备份目录、数据库文件名和导出路径",
+      "备份列表显示「手动备份 / 每日自动备份 / 每周自动备份」等直观名称",
+      "环境配置和恢复备份提示改得更直白",
+    ],
+  },
+  {
     version: "1.0.4",
     date: "2026-12-22",
     title: "修复更新时 server.exe 被占用",
