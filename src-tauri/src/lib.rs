@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -45,8 +45,8 @@ fn message_box(title: &str, text: &str) {
     };
     let text_w = to_wide(text);
     let title_w = to_wide(title);
-    // MB_OK | MB_ICONWARNING | MB_SETFOREGROUND
-    unsafe { MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), 0x0000_0040) };
+    // MB_OK(0) | MB_ICONWARNING(0x30) | MB_SETFOREGROUND(0x10000)
+    unsafe { MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), 0x0001_0030) };
 }
 
 #[cfg(not(windows))]
@@ -548,16 +548,28 @@ pub fn run() {
                 .and_then(|exe| exe.parent().map(Path::to_path_buf))
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            let _ = setup_tray(app);
+            // 托盘可用时：关窗只隐藏到托盘（保持提醒轮询与模型服务运行），真正退出走托盘菜单。
+            // 托盘创建失败时：不拦截关窗，否则用户既无托盘菜单、Alt+F4 也被吞，只能强杀进程
+            // （强杀会跳过 RunEvent::Exit 的后端/模型回收，造成端口占用残留）。
+            let tray_ready = Arc::new(Mutex::new(setup_tray(app).is_ok()));
+            if !*tray_ready.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+                eprintln!("[studia] tray setup failed; closing the window will exit the app");
+            }
 
-            // 关闭窗口只隐藏到托盘（保持提醒轮询与模型服务运行），真正退出走托盘菜单「退出」。
             if let Some(window) = app.get_webview_window("main") {
                 let target = window.clone();
+                let tray_ready = Arc::clone(&tray_ready);
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = target.hide();
-                        eprintln!("[studia] main window hidden to tray");
+                        let has_tray = *tray_ready
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if has_tray {
+                            api.prevent_close();
+                            let _ = target.hide();
+                            eprintln!("[studia] main window hidden to tray");
+                        }
+                        // 无托盘时不 prevent_close：窗口关闭 → Tauri 正常退出 → RunEvent::Exit 回收子进程。
                     }
                 });
             }
