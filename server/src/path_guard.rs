@@ -105,6 +105,14 @@ impl PathGuard {
         Ok(path)
     }
 
+    /// 知识库摄入源校验：拒绝数据库本体 / 备份快照 / 系统敏感文件。
+    /// 知识库匿名可检索，若允许把 studia.db 本身摄入，会经分块后泄露账号哈希与 API Key。
+    pub fn check_ingest_source(&self, raw: &str) -> Result<PathBuf, AppError> {
+        let path = self.normalize_user_path(raw)?;
+        self.reject_dangerous(&path, true)?;
+        Ok(path)
+    }
+
     /// 外部恢复源校验：允许任意外部 `.db` 快照（外带备份功能），但拒绝把数据库本体当恢复源、
     /// 拒绝 `\\?\` 设备路径与非 `.db` 文件。`path` 分支与备份列表分支互补。
     pub fn check_restore_source(&self, raw: &str) -> Result<PathBuf, AppError> {
@@ -267,6 +275,15 @@ mod tests {
         assert!(guard.check_export_target("\\\\localhost\\C$\\Windows\\x.txt").is_err());
         assert!(guard.check_text_path("  ").is_err());
         assert!(guard.check_text_path("a\0b").is_err());
+    }
+
+    #[test]
+    fn ingest_rejects_database_and_system_files() {
+        let guard = guard();
+        assert!(guard.check_ingest_source("C:/apps/studia/data/studia.db").is_err());
+        assert!(guard.check_ingest_source("C:/apps/studia/data/backups/studia-2026.db").is_err());
+        // 普通学习资料可正常摄入。
+        assert!(guard.check_ingest_source("D:/notes/高等数学.md").is_ok());
     }
 
     #[test]

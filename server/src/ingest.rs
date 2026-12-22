@@ -242,7 +242,8 @@ pub async fn ingest(
     let collection_id = crate::store::normalize_collection_id(request.collection_id.as_deref())
         .unwrap_or_else(|| crate::store::DEFAULT_COLLECTION_ID.to_string());
 
-    let path = PathBuf::from(&request.file_path);
+    // 知识库匿名可检索：禁止把数据库本体 / 备份 / 系统敏感文件摄入后泄露。
+    let path = state.path_guard.check_ingest_source(&request.file_path)?;
     let metadata = std::fs::metadata(&path).map_err(|error| {
         AppError::bad_request(format!(
             "file not found or not accessible: {} ({error})",
@@ -739,7 +740,8 @@ pub async fn start_ingest_job(
     let collection_id = crate::store::normalize_collection_id(request.collection_id.as_deref())
         .unwrap_or_else(|| crate::store::DEFAULT_COLLECTION_ID.to_string());
 
-    let path = PathBuf::from(&request.file_path);
+    // 知识库匿名可检索：禁止把数据库本体 / 备份 / 系统敏感文件摄入后泄露。
+    let path = state.path_guard.check_ingest_source(&request.file_path)?;
     let metadata = std::fs::metadata(&path).map_err(|error| {
         AppError::bad_request(format!(
             "file not found or not accessible: {} ({error})",
