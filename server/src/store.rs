@@ -166,58 +166,57 @@ impl ChunkStore {
 
         self.db.with_conn(|conn| {
             let tx = conn.transaction()?;
-            {
-                let mut find_doc = tx.prepare(
-                    "SELECT id FROM documents WHERE source = ?1 AND collection_id = ?2",
-                )?;
-                let mut insert_doc = tx.prepare(
-                    "INSERT INTO documents (id, source, collection_id, embedding_dim, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                let mut insert_chunk = tx.prepare(
-                    "INSERT INTO chunks (id, document_id, text, chunk_path) VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                let mut insert_vector = tx.prepare(
-                    "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
-                )?;
-
-                for (record, vector_bytes) in records.iter().zip(vectors.iter()) {
-                    let existing: Option<String> = find_doc
-                        .query_row(params![record.source, record.collection_id], |row| row.get(0))
-                        .optional()?;
-                    let document_id = match existing {
-                        Some(id) => id,
-                        None => {
-                            let id = crate::db::new_id();
-                            insert_doc.execute(params![
-                                id,
-                                record.source,
-                                record.collection_id,
-                                EMBEDDING_DIM as i64,
-                                now
-                            ])?;
-                            id
-                        }
-                    };
-
-                    insert_chunk.execute(params![
-                        record.id,
-                        document_id,
-                        record.text,
-                        record.chunk_path
-                    ])?;
-                    insert_vector.execute(params![
-                        record.id,
-                        record.collection_id,
-                        *vector_bytes
-                    ])?;
-                }
-            }
+            insert_records_in_tx(&tx, records, &vectors, &now)?;
             tx.commit()?;
             Ok(())
         })?;
 
         self.bump_version();
         Ok(records.len())
+    }
+
+    /// 单事务原子覆盖：删除指定 `(source, collection_id)` 的旧片段并写入新片段。
+    /// 任一步失败则整体回滚，避免「删旧成功、写新失败」造成旧数据永久丢失。
+    /// 返回删除的旧片段数（供上层判定是否为覆盖写入）。
+    pub async fn replace_in_collection(
+        &self,
+        source: &str,
+        collection_id: &str,
+        records: &[ChunkRecord],
+    ) -> Result<usize> {
+        if !self.table_exists().await? {
+            return Ok(0);
+        }
+        for record in records {
+            ensure!(
+                record.vector.len() == EMBEDDING_DIM,
+                "record `{}` has embedding dimension {} instead of {}",
+                record.id,
+                record.vector.len(),
+                EMBEDDING_DIM
+            );
+        }
+
+        let vectors: Vec<&[u8]> = records
+            .iter()
+            .map(|record| bytemuck::cast_slice(record.vector.as_slice()))
+            .collect();
+        let now = crate::db::now_iso();
+
+        let deleted = self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let deleted = delete_documents_matching_in_tx(
+                &tx,
+                "d.source = ?1 AND d.collection_id = ?2",
+                &[&source, &collection_id],
+            )?;
+            insert_records_in_tx(&tx, records, &vectors, &now)?;
+            tx.commit()?;
+            Ok(deleted)
+        })?;
+
+        self.bump_version();
+        Ok(deleted)
     }
 
     /// 写入文档级元数据（摄入完成后由 ingest 层调用）：内容 sha256 / 原始字节数 / MIME / 嵌入维度。
@@ -596,10 +595,65 @@ impl ChunkStore {
     }
 }
 
-/// 删除满足条件的文档（含其 chunks 与 vec0 向量），返回删除的片段数。
+/// 在给定事务内写入切片：按 `(source, collection_id)` 找或建文档，再写 chunks 正文与 vec0 向量。
+fn insert_records_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    records: &[ChunkRecord],
+    vectors: &[&[u8]],
+    now: &str,
+) -> rusqlite::Result<()> {
+    let mut find_doc = tx.prepare(
+        "SELECT id FROM documents WHERE source = ?1 AND collection_id = ?2",
+    )?;
+    let mut insert_doc = tx.prepare(
+        "INSERT INTO documents (id, source, collection_id, embedding_dim, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut insert_chunk = tx.prepare(
+        "INSERT INTO chunks (id, document_id, text, chunk_path) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut insert_vector = tx.prepare(
+        "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
+    )?;
+
+    for (record, vector_bytes) in records.iter().zip(vectors.iter()) {
+        let existing: Option<String> = find_doc
+            .query_row(params![record.source, record.collection_id], |row| row.get(0))
+            .optional()?;
+        let document_id = match existing {
+            Some(id) => id,
+            None => {
+                let id = crate::db::new_id();
+                insert_doc.execute(params![
+                    id,
+                    record.source,
+                    record.collection_id,
+                    EMBEDDING_DIM as i64,
+                    now
+                ])?;
+                id
+            }
+        };
+
+        insert_chunk.execute(params![
+            record.id,
+            document_id,
+            record.text,
+            record.chunk_path
+        ])?;
+        insert_vector.execute(params![
+            record.id,
+            record.collection_id,
+            *vector_bytes
+        ])?;
+    }
+    Ok(())
+}
+
+/// 在给定事务内删除满足条件的文档（含其 chunks 与 vec0 向量），返回删除的片段数。
 /// 顺序：先删向量（虚表不参与外键），再删 documents（chunks 由外键级联删除）。
-fn delete_documents_matching(
-    conn: &mut rusqlite::Connection,
+/// 不在此处 commit —— 由调用方决定事务边界，便于「删旧 + 写新」合并为单事务。
+fn delete_documents_matching_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     filter_sql: &str,
     filter_params: &[&dyn rusqlite::ToSql],
 ) -> rusqlite::Result<usize> {
@@ -607,24 +661,32 @@ fn delete_documents_matching(
         "SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id WHERE {filter_sql}"
     );
     let chunk_ids: Vec<String> = {
-        let mut stmt = conn.prepare(&select_sql)?;
+        let mut stmt = tx.prepare(&select_sql)?;
         let mapped = stmt.query_map(filter_params, |row| row.get::<_, String>(0))?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let tx = conn.transaction()?;
-    {
-        let mut delete_vector = tx.prepare("DELETE FROM chunk_vectors WHERE chunk_id = ?1")?;
-        for chunk_id in &chunk_ids {
-            delete_vector.execute(params![chunk_id])?;
-        }
-        tx.execute(
-            &format!("DELETE FROM documents AS d WHERE {filter_sql}"),
-            filter_params,
-        )?;
+    let mut delete_vector = tx.prepare("DELETE FROM chunk_vectors WHERE chunk_id = ?1")?;
+    for chunk_id in &chunk_ids {
+        delete_vector.execute(params![chunk_id])?;
     }
-    tx.commit()?;
+    tx.execute(
+        &format!("DELETE FROM documents AS d WHERE {filter_sql}"),
+        filter_params,
+    )?;
     Ok(chunk_ids.len())
+}
+
+/// 删除满足条件的文档（含其 chunks 与 vec0 向量），返回删除的片段数。独立事务版本。
+fn delete_documents_matching(
+    conn: &mut rusqlite::Connection,
+    filter_sql: &str,
+    filter_params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let deleted = delete_documents_matching_in_tx(&tx, filter_sql, filter_params)?;
+    tx.commit()?;
+    Ok(deleted)
 }
 
 /// 空串 / 纯空白视作「未指定集合」，返回 `None`；否则返回去空白后的 ID。
@@ -753,6 +815,28 @@ mod tests {
                 },
             ]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replace_in_collection_rolls_back_on_write_failure() {
+        let (dir, store) = temp_store("replace_atomic_rollback").await;
+        store.append(&[record("old-1", "sample.md")]).await.expect("initial append");
+
+        // 两条新切片共用同一 id：事务内第二条 INSERT 违反主键 → 整体回滚。
+        let dup = [record("new-1", "sample.md"), record("new-1", "sample.md")];
+        assert!(
+            store
+                .replace_in_collection("sample.md", DEFAULT_COLLECTION_ID, &dup)
+                .await
+                .is_err(),
+            "重复主键应导致覆盖失败"
+        );
+
+        let rows = store.load_all(None).await.expect("load_all failed");
+        assert_eq!(rows.len(), 1, "写新失败后旧切片必须保留（事务回滚）");
+        assert_eq!(rows[0].id, "old-1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

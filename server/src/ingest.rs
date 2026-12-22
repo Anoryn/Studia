@@ -1438,7 +1438,8 @@ fn normalize_pdf_text(text: &str) -> String {
     result
 }
 
-/// 按「集合 + source」覆盖写入：先删旧再写新；删除失败不回滚，记 `warn!` 后继续 `append`。
+/// 按「集合 + source」覆盖写入：删旧与写新在同一个事务内完成。
+/// 任一步失败整体回滚，避免「删旧成功、写新失败」导致旧数据永久丢失。
 async fn replace_source(
     store: &ChunkStore,
     source: &str,
@@ -1446,15 +1447,13 @@ async fn replace_source(
     records: &[ChunkRecord],
 ) -> Result<ReplaceOutcome, AppError> {
     let deleted = store
-        .delete_by_source_in_collection(source, collection_id)
+        .replace_in_collection(source, collection_id, records)
         .await;
     let (replaced, warning) = classify_delete_result(source, deleted);
 
     if let Some(message) = &warning {
         tracing::warn!(source = %source, collection = %collection_id, "{message}");
     }
-
-    store.append(records).await.map_err(AppError::internal)?;
 
     Ok(ReplaceOutcome { replaced, warning })
 }
