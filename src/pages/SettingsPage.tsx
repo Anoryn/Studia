@@ -731,7 +731,7 @@ export default function SettingsPage() {
 
               {token && (
                 <>
-                  <SectionCard title="个人资料" subtitle="保存后侧边栏与账号菜单会立即更新">
+                  <SectionCard title="个人资料" subtitle="保存后顶栏与账号菜单会立即更新">
                     <div className="ls-account-profile">
                       <div className="ls-profile-avatar-row">
                         <div className="ls-profile-avatar-preview">
@@ -792,7 +792,7 @@ export default function SettingsPage() {
                       <div className="ls-account-profile-form">
                         <div className="ls-setting-row-main">
                           <div className="ls-setting-row-title">显示昵称</div>
-                          <div className="ls-setting-row-desc">显示在侧边栏和账号菜单中，最多 24 个字符</div>
+                          <div className="ls-setting-row-desc">显示在顶栏和账号菜单中，最多 24 个字符</div>
                         </div>
                         <div className="ls-account-profile-control">
                           <TextInput

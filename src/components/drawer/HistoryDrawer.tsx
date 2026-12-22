@@ -120,7 +120,7 @@ export default function HistoryDrawer() {
       <HistoryList
         groups={groups}
         activeId={currentSessionId ?? undefined}
-        onSelect={selectSession}
+        onSelect={(id) => { selectSession(id); goTo("/"); }}
         onRename={renameSession}
         onTogglePin={togglePin}
         onDelete={deleteSession}

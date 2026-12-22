@@ -2,36 +2,50 @@
    Studia Design Tokens —— 唯一来源
    规则：一个主色、一套语义色、三档圆角 + 胶囊、6 档字阶、阴影只给浮层
    ========================================================================== */
+@font-face {
+  font-family: Fraunces;
+  src: url('/fonts/fraunces.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Studia Serif';
+  src: url('/fonts/studia-headings.woff2') format('woff2');
+  font-weight: 680;
+  font-display: swap;
+}
 :root {
+  --display: Fraunces, 'Studia Serif', 'Songti SC', SimSun, 'Noto Sans SC Variable', serif;
+  --landscape: url('/dawn.webp');
+  --sun: #e38246;
   color-scheme: light;
 
   /* 中性面 */
-  --bg: #fafaf9;
-  --surface: #ffffff;
-  --surface-2: #f5f4f2;
-  --surface-3: #edebe8;
-  --ink: #1c1917;
-  --ink-2: #57534e;
-  /* 次要文字保持 WCAG AA（在 #fafaf9 上约 4.9:1） */
-  --ink-3: #6f6862;
-  --line: #e7e5e4;
-  --line-strong: #d6d3d1;
+  --bg: #faf9f3;
+  --surface: #fffefa;
+  --surface-2: #f0f0e8;
+  --surface-3: #e3e6dc;
+  --ink: #182f2b;
+  --ink-2: #475e56;
+  --ink-3: #65746e;
+  --line: #dddfd4;
+  --line-strong: #bec9bf;
 
   /* 品牌：只做强调 */
-  --brand: #4f46e5;
-  --brand-hover: #4338ca;
-  --brand-soft: #eef2ff;
-  --brand-line: #c7d2fe;
-  --on-brand: #ffffff;
+  --brand: #1c6555;
+  --brand-hover: #114d41;
+  --brand-soft: #e3f0e7;
+  --brand-line: #b4d7c5;
+  --on-brand: #fffefa;
 
   /* 语义：只此一套 */
-  --ok: #059669;
+  --ok: #247450;
   --ok-soft: #ecfdf5;
-  --warn: #d97706;
+  --warn: #a25a15;
   --warn-soft: #fffbeb;
   --danger: #dc2626;
   --danger-soft: #fef2f2;
-  --info: #0284c7;
+  --info: #216882;
   --info-soft: #f0f9ff;
 
   /* 字阶：7 档 */
@@ -60,9 +74,9 @@
   --s-10: 40px;
 
   /* 阴影：只为浮层 / 极轻的贴地感 */
-  --shadow-xs: 0 1px 2px rgba(28, 25, 23, 0.05);
-  --shadow-float: 0 8px 24px -8px rgba(28, 25, 23, 0.18), 0 1px 2px rgba(28, 25, 23, 0.06);
-  --shadow-drawer: -12px 0 40px -12px rgba(28, 25, 23, 0.18);
+  --shadow-xs: 0 1px 2px rgba(30, 50, 42, 0.05);
+  --shadow-float: 0 12px 30px -14px rgba(30, 50, 42, 0.24), 0 1px 2px rgba(30, 50, 42, 0.06);
+  --shadow-drawer: -12px 0 40px -12px rgba(30, 50, 42, 0.2);
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -85,12 +99,12 @@
   --text-2: var(--ink-2);
   --text-3: var(--ink-3);
   --primary: var(--brand);
-  --primary-2: #818cf8;
+  --primary-2: #88cfaf;
   --primary-soft: var(--brand-soft);
   --hover: rgba(28, 25, 23, 0.045);
   --border: var(--line);
   --border-soft: var(--line);
-  --user-bubble: #f4f4f5;
+  --user-bubble: var(--brand-soft);
   --rose: var(--danger);
   --rose-soft: var(--danger-soft);
   --emerald: var(--ok);
@@ -109,22 +123,24 @@
 
 [data-mantine-color-scheme='dark'] {
   color-scheme: dark;
+  --landscape: url('/dusk.webp');
+  --sun: #f7c77a;
 
-  --bg: #0e0e10;
-  --surface: #17171a;
-  --surface-2: #1f1f24;
-  --surface-3: #26262c;
-  --ink: #f4f4f5;
-  --ink-2: #a1a1aa;
-  --ink-3: #8b8b94;
-  --line: #27272c;
-  --line-strong: #3a3a42;
+  --bg: #14211f;
+  --surface: #1b2d29;
+  --surface-2: #223934;
+  --surface-3: #2e4740;
+  --ink: #f6f4e9;
+  --ink-2: #bfcdc6;
+  --ink-3: #9daea7;
+  --line: #32453f;
+  --line-strong: #465e56;
 
-  --brand: #818cf8;
-  --brand-hover: #a5b4fc;
-  --brand-soft: rgba(129, 140, 248, 0.14);
-  --brand-line: rgba(129, 140, 248, 0.36);
-  --on-brand: #0e0e10;
+  --brand: #88cfaf;
+  --brand-hover: #a5dfc0;
+  --brand-soft: rgba(136, 207, 175, 0.14);
+  --brand-line: rgba(136, 207, 175, 0.36);
+  --on-brand: #14211f;
 
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.12);
@@ -141,6 +157,6 @@
   --shadow-hover: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px -14px rgba(0, 0, 0, 0.7);
 
   --hover: rgba(255, 255, 255, 0.055);
-  --user-bubble: #232329;
-  --primary-2: #a5b4fc;
+  --user-bubble: #284139;
+  --primary-2: #a5dfc0;
 }

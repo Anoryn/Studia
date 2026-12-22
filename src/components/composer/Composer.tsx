@@ -1,4 +1,4 @@
-import { ActionIcon, Textarea } from "@mantine/core";
+import { ActionIcon, Textarea, Button } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import {
   IconArrowUp,
@@ -10,7 +10,7 @@ import {
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { ingestPath } from "../../lib/api";
 import { fileToImageDataUrl } from "../../lib/image";
-import IconButton from "../topbar/IconButton";
+
 
 export interface ComposerProps {
   streaming: boolean;
@@ -22,7 +22,7 @@ export interface ComposerProps {
   focusToken?: string | null;
 }
 
-/** 输入区：圆角 16 卡片，聚焦只换 1px 主色边 + 3px 浅环；发送键为整页唯一实心主色元素。
+/** 输入区：上下两行分别用于编辑与附件操作。
  *  支持附一张图片（按钮选择或直接 Ctrl+V 粘贴截图），随问题一起发给本地视觉模型。 */
 export default function Composer({
   streaming,
@@ -161,8 +161,7 @@ export default function Composer({
         </div>
       )}
 
-      <div className="ls-composer-row">
-        <div data-tour="chat-input" style={{ flex: 1, display: "flex", minWidth: 0 }}>
+      <div data-tour="chat-input">
           <Textarea
             ref={inputRef}
             variant="unstyled"
@@ -179,7 +178,7 @@ export default function Composer({
                     ? "正在载入会话…"
                     : image !== null
                       ? "补充你的问题（可留空，直接让 AI 识别并解答图片）…"
-                      : "基于本地知识库提问，或粘贴一张题目截图…"
+                      : "输入问题，或粘贴题目截图…"
             }
             aria-label="提问输入框"
             value={value}
@@ -193,7 +192,7 @@ export default function Composer({
             styles={{
               root: { flex: 1 },
               input: {
-                fontSize: 14,
+                fontSize: 16,
                 lineHeight: 1.6,
                 padding: "8px 0",
                 maxHeight: 160,
@@ -215,34 +214,36 @@ export default function Composer({
           }}
         />
 
-        <IconButton
-          label="添加图片（可粘贴截图）"
-          icon={IconPhoto}
-          size={32}
-          radius={8}
-          loading={imageBusy}
-          onClick={() => {
-            if (!busy) fileInputRef.current?.click();
-          }}
-        />
-
-        <span data-tour="chat-attach" style={{ display: "inline-flex" }}>
-          <IconButton
-            label="上传文档或图片到知识库"
-            icon={IconPaperclip}
-            size={32}
-            radius={8}
+      <div className="ls-composer-row">
+        <span data-tour="chat-attach">
+          <Button
+            variant="subtle"
+            size="compact-sm"
+            aria-label="上传文档或图片到知识库"
+            title="上传文档或图片到知识库"
+            leftSection={<IconPaperclip size={18} stroke={1.7} />}
             loading={isUploading}
             onClick={() => void handleAttach()}
-          />
+          >添加资料</Button>
         </span>
+        <Button
+          variant="subtle"
+          size="compact-sm"
+          aria-label="添加图片（可粘贴截图）"
+          title="随问题发送一张图片，也可以直接粘贴截图"
+          leftSection={<IconPhoto size={18} stroke={1.7} />}
+          loading={imageBusy}
+          disabled={busy}
+          onClick={() => fileInputRef.current?.click()}
+        >图片提问</Button>
+        <span className="enter-hint">Enter 发送</span>
 
         {generating ? (
           <ActionIcon
             className="ls-send"
             variant="default"
-            size={34}
-            radius={8}
+            size={38}
+            radius="xl"
             aria-label="停止"
             onClick={onStop}
           >
@@ -253,13 +254,13 @@ export default function Composer({
             className="ls-send"
             variant="filled"
             color="brand"
-            size={34}
-            radius={8}
+            size={38}
+            radius="xl"
             aria-label="发送"
             onClick={submit}
             disabled={!canSend}
           >
-            <IconArrowUp size={16} stroke={2.4} />
+            <IconArrowUp size={20} stroke={2.4} />
           </ActionIcon>
         )}
       </div>

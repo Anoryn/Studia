@@ -2,14 +2,13 @@ import { Alert, Button, Loader } from "@mantine/core";
 import {
   IconAlertCircle,
   IconArrowRight,
-  IconBook2,
+  IconLock,
   IconCheck,
   IconRefresh,
-  IconRepeat,
   IconSparkles,
   IconX,
 } from "@tabler/icons-react";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import BrandMark from "../components/BrandMark";
 import { setupDetect, type ServiceStatus, type SetupDetect } from "../lib/api";
@@ -44,34 +43,12 @@ function CheckRow({
   );
 }
 
-function FeatureRow({
-  icon,
-  title,
-  detail,
-}: {
-  icon: ReactNode;
-  title: string;
-  detail: string;
-}) {
-  return (
-    <div className="ls-check-row">
-      <span className="ls-soft" data-tone="brand" style={{ width: 30, height: 30 }}>
-        {icon}
-      </span>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div className="ls-check-row-title">{title}</div>
-        <div className="ls-check-row-detail">{detail}</div>
-      </div>
-    </div>
-  );
-}
-
 function ServiceRow({ label, status }: { label: string; status: ServiceStatus }) {
   return (
     <CheckRow
       ok={status.reachable}
       title={`${label} · ${status.reachable ? "已连接" : "未连接"}`}
-      detail={status.reachable ? undefined : "可在设置中改用外部 OpenAI 兼容 API"}
+      detail={status.reachable ? undefined : "请检查本地模型服务或 OpenAI 兼容接口"}
     />
   );
 }
@@ -111,67 +88,36 @@ export default function WelcomePage() {
   const gpu = detect?.gpu;
 
   return (
-    <div className="ls-welcome">
-      <div className="ls-wizard-card">
-        <div className="ls-wizard-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-            <BrandMark size={28} />
-            <span style={{ fontSize: 14.5, fontWeight: 700, letterSpacing: "-0.015em" }}>Studia</span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            {STEP_LIST.map((item) => (
-              <span
-                key={item}
-                className="ls-wizard-dot"
-                data-active={step === item ? "true" : "false"}
-                data-done={STEP_LIST.indexOf(step) > STEP_LIST.indexOf(item) ? "true" : "false"}
-              />
-            ))}
-          </div>
+    <main className="ls-scroll introduction" data-step={step}>
+      <header className="entry-head">
+        <div className="wordmark"><BrandMark size={36} />Studia</div>
+        <div className="entry-steps" aria-label={`第 ${STEP_LIST.indexOf(step) + 1} 步，共 3 步`}>
+          {["欢迎", "环境检测", "检测结果"].map((label, index) => (
+            <span key={label} aria-current={STEP_LIST[index] === step ? "step" : undefined}
+              data-done={STEP_LIST.indexOf(step) > index}>
+              <i>{STEP_LIST.indexOf(step) > index ? <IconCheck size={14} /> : index + 1}</i>
+              <span>{label}</span>
+            </span>
+          ))}
         </div>
-
+      </header>
+      <div className="entry-body" aria-live="polite">
         {step === "welcome" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-            <div>
-              <div className="ls-wizard-title" style={{ marginTop: 0 }}>
-                欢迎使用 Studia
-              </div>
-              <div className="ls-wizard-sub">
-                一个完全跑在你自己电脑上的 AI 学习工作台——本地知识库问答、学习计划、错题本、复习提醒、AI 答疑与学习诊断，数据只存在本机。
-              </div>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <FeatureRow
-                icon={<IconBook2 size={16} stroke={1.9} />}
-                title="本地知识库问答"
-                detail="上传 PDF / Word / PPT / Excel / TXT / MD，切块、嵌入、混合检索与重排，回答带引用来源"
-              />
-              <FeatureRow
-                icon={<IconRepeat size={16} stroke={1.9} />}
-                title="学习闭环"
-                detail="计划 → 每日打卡 → 薄弱点 → 错题本 → 复习 → AI 学习诊断"
-              />
-              <FeatureRow
-                icon={<IconSparkles size={16} stroke={1.9} />}
-                title="自带模型或接外部 API"
-                detail="复用本机 llama.cpp 三服务，也可以在设置里换成任意 OpenAI 兼容 API"
-              />
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
-              <Button variant="subtle" onClick={finish}>
-                跳过，直接进入
-              </Button>
-              <Button size="md" rightSection={<IconArrowRight size={16} />} onClick={() => void runDetect()}>
+          <section className="book-cover">
+            <h1>欢迎使用 <em>Studia</em></h1>
+            <p>在自己的资料里找答案，把疑问记进错题本。<br />跟着学习计划，在合适的时候再复习。</p>
+            <div className="entry-actions">
+              <Button size="md" rightSection={<IconArrowRight size={18} />} onClick={() => void runDetect()}>
                 开始检测本机环境
               </Button>
+              <Button size="md" variant="default" onClick={finish}>跳过，直接进入</Button>
             </div>
-          </div>
+            <div className="entry-note"><IconLock size={15} />资料与学习记录保存在本机</div>
+          </section>
         )}
 
         {step === "detecting" && (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "44px 0" }}>
+          <div className="detecting">
             <Loader size="md" />
             <div style={{ fontSize: 14, fontWeight: 600 }}>正在检测本机环境…</div>
             <div className="ls-muted">正在检查显卡、llama.cpp、模型文件与模型服务，大约几秒钟</div>
@@ -179,11 +125,11 @@ export default function WelcomePage() {
         )}
 
         {step === "result" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="detect-result">
             <div>
-              <div className="ls-wizard-title" style={{ marginTop: 0 }}>
-                {error ? "检测没有完成" : allReachable ? "环境就绪，可以开始学习了" : "还差一点就能开始"}
-              </div>
+              <h1 className="ls-title">
+                {error ? "检测没有完成" : allReachable ? "环境就绪，可以开始学习了" : "模型服务尚未就绪"}
+              </h1>
             </div>
 
             {error && (
@@ -221,7 +167,7 @@ export default function WelcomePage() {
                       <CheckRow
                         ok={false}
                         title="未检测到 llama.cpp"
-                        detail="不影响使用：在设置里指向外部 OpenAI 兼容 API 即可"
+                        detail="也可以使用已配置的 OpenAI 兼容接口"
                       />
                     )}
                     <div className="ls-muted" style={{ marginTop: 10 }}>
@@ -236,13 +182,13 @@ export default function WelcomePage() {
                   </div>
                   {models?.exists ? (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <CheckRow ok={models.files.chat} title="对话模型" detail={models.files.chat ? "已就绪" : "未找到，可通过设置改用外部 API"} />
-                      <CheckRow ok={models.files.embed} title="嵌入模型" detail={models.files.embed ? "已就绪" : "未找到，可通过设置改用外部 API"} />
-                      <CheckRow ok={models.files.rerank} title="重排模型" detail={models.files.rerank ? "已就绪" : "未找到，可通过设置改用外部 API"} />
+                      <CheckRow ok={models.files.chat} title="对话模型" detail={models.files.chat ? "已就绪" : "未找到，可改用外部 API"} />
+                      <CheckRow ok={models.files.embed} title="嵌入模型" detail={models.files.embed ? "已就绪" : "未找到，可改用外部 API"} />
+                      <CheckRow ok={models.files.rerank} title="重排模型" detail={models.files.rerank ? "已就绪" : "未找到，可改用外部 API"} />
                     </div>
                   ) : (
                     <div className="ls-muted">
-                      未在常见目录找到模型文件。可以在设置里改用外部 OpenAI 兼容 API 直接开始。
+                      未在常见目录找到模型文件，也可以使用 OpenAI 兼容接口。
                     </div>
                   )}
                 </div>
@@ -264,14 +210,14 @@ export default function WelcomePage() {
                   <div className="ls-banner">
                     <IconAlertCircle size={17} />
                     <div className="ls-banner-body">
-                      有模型服务未连接：可以在「设置 → 模型与 API」里改成外部 OpenAI 兼容 API，或先启动本机模型服务后再重新检测。
+                      部分模型服务未连接。请先启动模型服务再重新检测，也可以先进入 Studia 使用其他功能。
                     </div>
                   </div>
                 )}
               </>
             )}
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 4, gap: 10, flexWrap: "wrap" }}>
+            <div className="detect-actions">
               <div style={{ display: "flex", gap: 8 }}>
                 <Button
                   variant="default"
@@ -288,7 +234,7 @@ export default function WelcomePage() {
                     navigate("/settings");
                   }}
                 >
-                  去设置模型
+                  打开设置
                 </Button>
               </div>
               <Button
@@ -302,7 +248,6 @@ export default function WelcomePage() {
           </div>
         )}
       </div>
-      <div className="ls-welcome-foot">所有数据仅保存在本机 · 设置可在右上角头像菜单里随时修改</div>
-    </div>
+    </main>
   );
 }

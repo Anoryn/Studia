@@ -25,7 +25,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
   const token = useAuthStore((state) => state.token);
   const location = useLocation();
   if (!token) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
   return <>{children}</>;
 }
@@ -68,8 +68,9 @@ export default function App() {
   return (
     <Suspense fallback={<RouteFallback />}>
       <Routes>
-        {/* 首启向导独立全屏（不套侧栏布局） */}
+        {/* 首启向导独立全屏（独立于主导航） */}
         <Route path="/welcome" element={<WelcomePage />} />
+        <Route path="/login" element={<LoginPage />} />
         <Route element={<RootLayout />}>
           <Route path="/" element={<ChatPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
@@ -83,10 +84,9 @@ export default function App() {
           <Route path="/mistakes" element={<RequireAuth><MistakesPage /></RequireAuth>} />
           <Route path="/review" element={<RequireAuth><ReviewPage /></RequireAuth>} />
           <Route path="/messages" element={<RequireAuth><MessagesPage /></RequireAuth>} />
-          {/* AI 助手：答疑 + 诊断合并为同一入口，由侧栏切换（?tab=qa|diagnosis） */}
+          {/* AI 助手：答疑 + 诊断合并为同一入口，由顶栏切换（?tab=qa|diagnosis） */}
           <Route path="/assistant" element={<RequireAuth><AssistantPage /></RequireAuth>} />
           <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/login" element={<LoginPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

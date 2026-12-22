@@ -376,7 +376,7 @@ export default function MistakesPage() {
   return (
     <PageShell
       title="错题本"
-      description="把做错的题收进来，标注薄弱点，隔几天回来看看，直到真的掌握 · 题目、答案与解析支持 Markdown / LaTeX 公式"
+      description="收录错题，重做时可折叠答案和解析。支持 Markdown 与 LaTeX 公式。"
       actions={
         <>
           <Tooltip label="刷新">
@@ -468,7 +468,7 @@ export default function MistakesPage() {
             </div>
             <div>
               {items.length === 0
-                ? "把做错的题录进来，复习计划和 AI 诊断都会用得上"
+                ? "手动录入一道题，也可以从对话回答下方收录。"
                 : "换个筛选条件或关键词试试"}
             </div>
             {items.length === 0 && (
@@ -499,7 +499,9 @@ export default function MistakesPage() {
                       <MathText content={item.content} />
                     </div>
                     {(item.answer || item.analysis) && (
-                      <div className="ls-mistake-extra">
+                      <details className="solution" open>
+                        <summary>{item.answer && item.analysis ? "答案与解析" : item.answer ? "参考答案" : "解题思路"}</summary>
+                        <div className="ls-mistake-extra">
                         {item.answer && (
                           <div className="ls-mistake-extra-row">
                             <span className="ls-mistake-extra-label" data-kind="answer">
@@ -517,6 +519,7 @@ export default function MistakesPage() {
                           </div>
                         )}
                       </div>
+                      </details>
                     )}
                     <div className="ls-mistake-meta">
                       <span className="ls-status">

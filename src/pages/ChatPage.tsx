@@ -9,7 +9,7 @@ import {
   IconWand,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import BrandMark from "../components/BrandMark";
+import { Link } from "react-router-dom";
 import Composer from "../components/composer/Composer";
 import ChunkDrawer from "../components/message/ChunkDrawer";
 import MessageAI from "../components/message/MessageAI";
@@ -33,19 +33,19 @@ interface Suggestion {
 const SUGGESTIONS: Suggestion[] = [
   {
     icon: IconBook2,
-    title: "总结这份资料的核心概念",
+    title: "总结核心概念",
     sub: "快速建立知识框架",
     prompt: "请总结当前知识库资料的核心概念，并列出关键要点。",
   },
   {
     icon: IconColumns2,
-    title: "对比两个容易混淆的知识点",
+    title: "对比易混知识点",
     sub: "找出差异与适用条件",
     prompt: "帮我对比资料中两个容易混淆的知识点，说明它们的区别和各自适用的条件。",
   },
   {
     icon: IconChecklist,
-    title: "出 3 道练习题并附答案解析",
+    title: "出 3 道练习题",
     sub: "检验是否真的掌握",
     prompt: "根据当前知识库内容出 3 道练习题，并给出答案和解析。",
   },
@@ -175,7 +175,7 @@ export default function ChatPage() {
       if (sources.length === 1) return `${sources[0]} · ${chunks} 处引用`;
       return `${sources.join(" + ")} · 共 ${chunks} 处引用`;
     }
-    return "本地知识库 · 已连接";
+    return "本地知识库";
   }, [messages]);
 
   const busy = streaming || reconnecting;
@@ -193,12 +193,12 @@ export default function ChatPage() {
   };
 
   return (
-    <div className="ls-chat">
+    <div className="ls-chat" data-empty={messages.length === 0}>
       <div className="ls-chat-top">
         <span data-tour="new-chat-btn">
           <Button
             variant="default"
-            size="compact-sm"
+            size="sm"
             leftSection={<IconPlus size={14} stroke={2} />}
             onClick={createSession}
           >
@@ -217,30 +217,6 @@ export default function ChatPage() {
         }}
       >
         <div className="ls-chat-col">
-          {ready && messages.length === 0 && (
-            <div className="ls-chat-empty">
-              <BrandMark size={44} radius={12} className="ls-chat-empty-mark" />
-              <h2>今天想学点什么？</h2>
-              <p>基于你本地知识库里的资料检索并回答，每个结论都能点开引用核对原文。</p>
-              <div className="ls-suggest">
-                {suggestions.map(({ icon: Icon, title, sub, prompt }) => (
-                  <button
-                    key={title}
-                    type="button"
-                    className="ls-suggest-item"
-                    onClick={() => ask(prompt)}
-                  >
-                    <span className="sug-icon">
-                      <Icon size={16} stroke={1.8} />
-                    </span>
-                    <span>{title}</span>
-                    <span className="sug-sub">{sub}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           <div
             style={{
               height: virtualizer.getTotalSize(),
@@ -287,7 +263,8 @@ export default function ChatPage() {
         </div>
       </div>
 
-      {showJump && (
+      <div className="ls-composer-wrap">
+      {showJump && messages.length > 0 && (
         <button
           type="button"
           className="ls-jump"
@@ -302,8 +279,13 @@ export default function ChatPage() {
         </button>
       )}
 
-      <div className="ls-composer-wrap">
         <div className="ls-composer-in">
+          {messages.length === 0 && (
+            <header className="ls-chat-empty">
+              <h1>今天想学点什么？</h1>
+              <p>从<Link to="/documents">本地知识库</Link>中查找答案，点击引用即可回看原文。</p>
+            </header>
+          )}
           <Composer
             streaming={streaming}
             reconnecting={reconnecting}
@@ -312,16 +294,23 @@ export default function ChatPage() {
             onStop={abort}
             focusToken={currentSessionId}
           />
+          {ready && messages.length === 0 ? (
+            <div className="ls-suggest" aria-label="试着提问">
+              {suggestions.map(({ icon: Icon, title, sub, prompt }) => (
+                <button key={prompt} type="button" title={sub} onClick={() => ask(prompt)}>
+                  <Icon size={17} stroke={1.75} /><span>{title}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
           <div className="ls-chat-status">
             <span className="ls-chat-status-left">
-              <span
-                className="ls-kb-dot"
-                style={busy ? { background: "var(--warn)" } : undefined}
-              />
+              <IconBook2 size={15} />
               {kbMeta}
             </span>
             <span>{hint}</span>
           </div>
+          )}
         </div>
       </div>
 

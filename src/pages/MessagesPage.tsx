@@ -118,7 +118,7 @@ export default function MessagesPage() {
   return (
     <PageShell
       title="消息中心"
-      description="计划变动、打卡与诊断通知都会出现在这里，未读消息会显示在顶栏铃铛角标"
+      description="查看学习提醒、计划变动和诊断通知。"
       actions={
         <>
           <Tooltip label="刷新">
@@ -204,6 +204,14 @@ export default function MessagesPage() {
                 className="ls-msg-item"
                 data-unread={raw.read ? "false" : "true"}
                 style={index > 0 ? { borderTop: "1px solid var(--line)" } : undefined}
+                role={raw.read ? undefined : "button"}
+                tabIndex={raw.read ? undefined : 0}
+                onKeyDown={(event) => {
+                  if (!raw.read && (event.key === "Enter" || event.key === " ")) {
+                    event.preventDefault();
+                    void markOne(raw);
+                  }
+                }}
                 onClick={() => void markOne(raw)}
               >
                 <span className="ls-soft" data-tone={meta.tone}>

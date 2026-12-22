@@ -5,7 +5,7 @@ import { driver } from "driver.js";
 import "driver.js/dist/driver.css";
 import HistoryDrawer from "../components/drawer/HistoryDrawer";
 import ErrorBoundary from "../components/ErrorBoundary";
-import Sidebar from "../components/shell/Sidebar";
+import TopNavigation from "../components/shell/Sidebar";
 import { listMessages } from "../lib/studyApi";
 import { useAuthStore } from "../stores/authStore";
 import { useHistoryStore } from "../stores/historyStore";
@@ -55,7 +55,7 @@ function getTourSteps() {
       popover: {
         title: "历史会话",
         description: "过往问答记录保存在这里，随时回顾。",
-        side: "right" as const,
+        side: "bottom" as const,
         align: "start" as const,
       },
     },
@@ -80,7 +80,7 @@ function getTourSteps() {
       element: '[data-tour="chat-attach"]',
       popover: {
         title: "上传文档",
-        description: "点击这里或直接拖拽文件，导入 PDF / Word / PPT / Excel / MD / TXT 到知识库。",
+        description: "选择要加入知识库的文件。也可以在知识库页面拖入资料。",
         side: "top" as const,
       },
     },
@@ -95,6 +95,8 @@ function startTour() {
 
   const driverObj = driver({
     showProgress: true,
+    progressText: "{{current}} / {{total}}",
+    popoverClass: "study-tour",
     nextBtnText: "下一步",
     prevBtnText: "上一步",
     doneBtnText: "完成",
@@ -139,7 +141,7 @@ export default function RootLayout() {
         // 同时发系统原生通知：窗口隐藏到托盘时也能看到提醒（非 Tauri 环境自动忽略）。
         void pushNativeNotifications(fresh.slice(0, REMINDER_TOAST_LIMIT));
         writeSeenReminders([...seen, ...fresh.map((item) => item.id)]);
-        // 通知侧栏刷新未读角标。
+        // 通知顶栏刷新未读角标。
         window.dispatchEvent(new CustomEvent("studia:messages-changed"));
       } catch {
         // 后端未就绪或离线：下一轮再试
@@ -182,7 +184,7 @@ export default function RootLayout() {
     <>
       <HistoryDrawer />
       <div className="ls-shell">
-        <Sidebar />
+        <TopNavigation />
         <main className="ls-main">
           <ErrorBoundary resetKey={`${location.pathname}${location.search}`}>
             <Outlet />

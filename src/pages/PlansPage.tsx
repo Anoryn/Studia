@@ -15,6 +15,7 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconCalendarPlus,
+  IconArrowRight,
   IconCheck,
   IconCircleCheck,
   IconDots,
@@ -376,7 +377,7 @@ export default function PlansPage() {
   return (
     <PageShell
       title="学习计划"
-      description="制定阶段复习计划，按天打卡并跟踪完成度"
+      description="给目标定个期限，拆成每天能完成的小任务。"
       actions={
         <>
           <Tooltip label="刷新">
@@ -421,18 +422,26 @@ export default function PlansPage() {
       )}
 
       {!loading && !error && plans.length === 0 && (
-        <div className="ls-card">
-          <div className="ls-empty">
-            <div className="ls-empty-icon">
-              <IconCalendarPlus size={22} stroke={1.7} />
+        <section className="plan-start">
+          {filter === "all" ? (
+            <>
+              <h2>从一个小目标开始</h2>
+              <p>选择模板后可以调整日期、每日任务和知识点。</p>
+              {PLAN_TEMPLATES.map((template) => (
+                <button key={template.key} type="button" onClick={() => { openCreate(); applyTemplate(template); }}>
+                  <span>{template.label}</span><span>{template.days} 天</span>
+                  <IconArrowRight size={17} />
+                </button>
+              ))}
+              <Button variant="light" onClick={openCreate}>创建空白计划</Button>
+            </>
+          ) : (
+            <div className="ls-empty">
+              <div className="ls-empty-title">没有符合此状态的计划</div>
+              <Button variant="subtle" onClick={() => setFilter("all")}>查看全部计划</Button>
             </div>
-            <div className="ls-empty-title">还没有学习计划</div>
-            <div>创建一个计划，之后每天的打卡、薄弱点与诊断都会围绕它展开</div>
-            <Button className="ls-empty-cta" size="xs" onClick={openCreate}>
-              创建第一个计划
-            </Button>
-          </div>
-        </div>
+          )}
+        </section>
       )}
 
       {!loading && plans.length > 0 && (

@@ -12,15 +12,15 @@ export interface AssistantPageProps {
 const COPY: Record<AssistantTab, { title: string; description: string }> = {
   qa: {
     title: "智能答疑",
-    description: "先检索本地知识库再作答，每个结论都标注引用，点开即可核对原文",
+    description: "围绕一个知识点连续追问，回答下方可查看相关资料。",
   },
   diagnosis: {
     title: "学习诊断",
-    description: "结合学习计划、打卡记录与薄弱点生成阶段诊断报告，给出下一阶段的重点建议",
+    description: "回看一段时间的学习记录，找出接下来需要巩固的内容。",
   },
 };
 
-/** AI 助手：答疑与学习诊断共用同一页面，由侧栏在「智能答疑 / 学习诊断」之间切换（?tab=qa|diagnosis）。 */
+/** AI 助手：答疑与学习诊断共用同一页面，由顶栏在「智能答疑 / 学习诊断」之间切换（?tab=qa|diagnosis）。 */
 export default function AssistantPage({ initialTab = "qa" }: AssistantPageProps) {
   const [params] = useSearchParams();
   const tabParam = params.get("tab");

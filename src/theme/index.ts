@@ -1,17 +1,9 @@
 import { createTheme, type MantineColorsTuple } from "@mantine/core";
 
-/** 主色：靛蓝（与 tokens.css 的 --brand 对齐），light 用 shade 7，dark 用 shade 4。 */
+/** 首次加载的松绿色板，后续由用户的强调色选择同步。 */
 const brand: MantineColorsTuple = [
-  "#eef2ff",
-  "#e0e7ff",
-  "#c7d2fe",
-  "#a5b4fc",
-  "#818cf8",
-  "#6366f1",
-  "#4f46e5",
-  "#4338ca",
-  "#3730a3",
-  "#312e81",
+  "#e3f0e7", "#d3ebdc", "#b4d7c5", "#9ddabc", "#88cfaf",
+  "#418971", "#1c6555", "#114d41", "#123f35", "#0c342c",
 ];
 
 /** 中性暖灰：与 tokens.css 的 ink / line 对齐，避免冷灰「后台感」。 */
@@ -28,18 +20,18 @@ const gray: MantineColorsTuple = [
   "#1c1917",
 ];
 
-/** 中性炭黑（不带紫调）。 */
+/** 夜间墨绿。 */
 const dark: MantineColorsTuple = [
   "#f4f4f5",
   "#e4e4e7",
-  "#a1a1aa",
-  "#71717a",
-  "#3f3f46",
-  "#26262c",
-  "#1f1f24",
-  "#17171a",
-  "#121214",
-  "#0e0e10",
+  "#bfcdc6",
+  "#71857e",
+  "#465e56",
+  "#2e4740",
+  "#223934",
+  "#1b2d29",
+  "#172622",
+  "#14211f",
 ];
 
 const FONT_FAMILY =
@@ -53,9 +45,9 @@ export const theme = createTheme({
   defaultRadius: "sm",
   radius: {
     xs: "4px",
-    sm: "8px",
+    sm: "10px",
     md: "12px",
-    lg: "16px",
+    lg: "18px",
     xl: "20px",
   },
   fontFamily: FONT_FAMILY,

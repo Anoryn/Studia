@@ -1,5 +1,5 @@
 import { Alert, Anchor, Button, SegmentedControl, TextInput } from "@mantine/core";
-import { IconAlertCircle } from "@tabler/icons-react";
+import { IconAlertCircle, IconArrowLeft, IconLock } from "@tabler/icons-react";
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import BrandMark from "../components/BrandMark";
@@ -67,12 +67,16 @@ export default function LoginPage() {
   const message = localError ?? error;
 
   return (
-    <div className="ls-scroll ls-auth-wrap">
-      <div className="ls-auth-card">
+    <main className="ls-scroll sign-in">
+      <aside className="login-art" aria-hidden="true"><div className="wordmark"><BrandMark size={37} />Studia</div></aside>
+      <div className="login-pane">
+        <button type="button" className="text-link back" onClick={() => navigate("/")}>
+          <IconArrowLeft size={16} />返回对话
+        </button>
+      <form className="ls-auth-card" onSubmit={(event) => { event.preventDefault(); if (!busy) void submit(); }}>
         <div className="ls-auth-head">
-          <BrandMark size={40} radius={12} />
-          <h1 className="ls-auth-title">登录 Studia</h1>
-          <p className="ls-auth-sub">学习计划、打卡、答疑与诊断数据都只保存在这台电脑上</p>
+          <h1 className="ls-title">{mode === "login" ? "欢迎回来" : "创建本地账号"}</h1>
+          <p>{mode === "login" ? "登录 Studia，继续你的学习计划。" : "用于管理这台电脑上的学习计划、错题和复习记录。"}</p>
         </div>
 
         <SegmentedControl
@@ -118,9 +122,6 @@ export default function LoginPage() {
           placeholder={mode === "register" ? "至少 6 位" : "输入密码"}
           value={password}
           onChange={(event) => setPassword(event.currentTarget.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void submit();
-          }}
           autoComplete={mode === "login" ? "current-password" : "new-password"}
         />
 
@@ -131,17 +132,15 @@ export default function LoginPage() {
             placeholder="再输入一次"
             value={confirm}
             onChange={(event) => setConfirm(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") void submit();
-            }}
             autoComplete="new-password"
           />
         )}
 
-        <Button loading={busy} size="md" onClick={() => void submit()} mt={2}>
+        <Button type="submit" loading={busy} size="md" mt={2}>
           {mode === "login" ? "登录" : "注册并登录"}
         </Button>
 
+        <div className="entry-note"><IconLock size={15} />账号和学习记录仅保存在本机</div>
         <div className="ls-auth-foot">
           <span>不想登录？</span>
           <Anchor
@@ -154,7 +153,8 @@ export default function LoginPage() {
             返回知识库对话
           </Anchor>
         </div>
+      </form>
       </div>
-    </div>
+    </main>
   );
 }

@@ -11,6 +11,7 @@ import {
 import { notifications } from "@mantine/notifications";
 import { IconAlertCircle, IconCalendarPlus, IconRefresh } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import PageShell from "../components/PageShell";
 import { SkeletonCard, SkeletonRows } from "../components/Skeleton";
 import { getSettings } from "../lib/api";
@@ -216,7 +217,7 @@ export default function CheckinPage() {
   return (
     <PageShell
       title="学习打卡"
-      description="记录每天的学习状态、时长与薄弱点；薄弱点会自动累计并用于学习诊断"
+      description="记录每天的学习时长和进度，标记的薄弱点将用于学习诊断。"
       actions={
         <>
           <Tooltip label="刷新">
@@ -254,8 +255,8 @@ export default function CheckinPage() {
       )}
 
       {!loading && !error && (
-        <>
-          <section className="ls-card" style={{ overflow: "hidden" }}>
+        <div className="checkin-layout">
+          <section className="checkin-list">
             <div className="ls-card-head ls-card-head-tight" style={{ padding: "16px 16px 10px", marginBottom: 0 }}>
               <div>
                 <div className="ls-section-title">今日任务</div>
@@ -273,7 +274,7 @@ export default function CheckinPage() {
             {today.length === 0 ? (
               <div className="ls-empty" style={{ paddingTop: 18 }}>
                 <div>今天没有进行中的学习计划。</div>
-                <div>请先到「学习计划」创建或恢复计划。</div>
+                <div>去<Link className="text-link" to="/plans">学习计划</Link>创建或恢复计划。</div>
               </div>
             ) : (
               <div className="ls-stagger">
@@ -308,7 +309,7 @@ export default function CheckinPage() {
             )}
           </section>
 
-          <section className="ls-card" style={{ overflow: "hidden" }}>
+          <section className="checkin-list">
             <div className="ls-card-head ls-card-head-tight" style={{ padding: "16px 16px 10px", marginBottom: 0 }}>
               <div>
                 <div className="ls-section-title">打卡记录</div>
@@ -366,29 +367,28 @@ export default function CheckinPage() {
             )}
           </section>
 
-          <section
-            className="ls-card ls-card-pad"
-            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}
-          >
-            <div>
-              <div className="ls-section-title">专注计时</div>
-              <div className="ls-section-sub">
-                番茄钟 · 默认 {defaultFocus} 分钟（在「设置 → 学习提醒与专注」里调整专注时长）
+          <section className="focus-timer" data-running={timerRunning}>
+            <h2>专注计时</h2>
+            <div className="clock-face">
+              <svg viewBox="0 0 200 200" aria-hidden="true">
+                <circle cx="100" cy="100" r="93" stroke="var(--line)" />
+                <circle cx="100" cy="100" r="93" stroke="var(--brand)" pathLength="100"
+                  strokeDasharray={`${remaining / timerTotal * 100} 100`} strokeLinecap="round" />
+                <circle cx="100" cy="100" r="84" stroke="var(--ink-3)" pathLength="120" strokeDasharray=".16 1.84" />
+              </svg>
+              <div role="timer" aria-label="专注剩余时间">
+                {String(Math.floor(remaining / 60)).padStart(2, "0")}:{String(remaining % 60).padStart(2, "0")}
               </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span style={{ fontVariantNumeric: "tabular-nums", fontSize: 26, fontWeight: 600, letterSpacing: 0.5 }}>
-                {String(Math.floor(remaining / 60)).padStart(2, "0")}:{String(remaining % 60).padStart(2, "0")}
-              </span>
-              <Button size="sm" onClick={toggleTimer}>
-                {timerRunning ? "暂停" : remaining === 0 ? "重新开始" : "开始专注"}
+            <div className="ls-actions">
+              <Button onClick={toggleTimer}>
+                {timerRunning ? "暂停" : remaining === 0 ? "重新开始" : remaining < timerTotal ? "继续专注" : "开始专注"}
               </Button>
-              <Button size="sm" variant="default" onClick={resetTimer}>
-                重置
-              </Button>
+              <Button variant="default" onClick={resetTimer}>重置</Button>
             </div>
+            <Link className="text-link" to="/settings?tab=general">默认时长 {defaultFocus} 分钟</Link>
           </section>
-        </>
+        </div>
       )}
 
       <Modal

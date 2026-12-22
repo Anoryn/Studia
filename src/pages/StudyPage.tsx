@@ -7,14 +7,12 @@ import {
   IconCalendarCheck,
   IconCheck,
   IconCircleCheck,
-  IconFlame,
   IconNotebook,
   IconRefresh,
   IconRepeat,
-  IconClock,
   IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 import MathText from "../components/MathText";
 import PageShell from "../components/PageShell";
@@ -94,38 +92,17 @@ function parseDate(value: string): Date {
   return new Date(y, (m || 1) - 1, d || 1);
 }
 
-function StatCard({
-  icon,
-  tone,
-  label,
-  value,
-  decimals = 0,
-  unit,
-}: {
-  icon: ReactNode;
-  tone: string;
+function StudyTotal({ label, value, decimals = 0, unit }: {
   label: string;
   value: number;
   decimals?: number;
-  unit?: string;
+  unit: string;
 }) {
   const shown = useCountUp(value, decimals);
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "4px 16px", flex: 1, minWidth: 0 }}>
-      <span className="ls-soft" data-tone={tone} style={{ width: 34, height: 34 }}>
-        {icon}
-      </span>
-      <div style={{ minWidth: 0 }}>
-        <div className="ls-stat-value ls-num" style={{ fontSize: 19, marginTop: 0 }}>
-          {shown}
-          {unit && (
-            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-3)", marginLeft: 3 }}>
-              {unit}
-            </span>
-          )}
-        </div>
-        <div className="ls-stat-label">{label}</div>
-      </div>
+    <div>
+      <dt>{label}</dt>
+      <dd><strong>{shown}</strong>{unit}</dd>
     </div>
   );
 }
@@ -217,9 +194,9 @@ export default function StudyPage() {
 
   let subtitle = "开始今天的学习吧";
   if (data) {
-    if (todayTotal === 0) subtitle = "今天还没有进行中的学习计划，创建一个小目标开始吧";
-    else if (remainingToday === 0) subtitle = "今天的打卡任务全部完成，给自己一点掌声";
-    else subtitle = `今天还有 ${remainingToday} 个计划待打卡，一步一步来`;
+    if (todayTotal === 0) subtitle = "今天还没有安排";
+    else if (remainingToday === 0) subtitle = "今天的任务已全部完成";
+    else subtitle = `还有 ${remainingToday} 个计划待完成`;
   }
 
   const totalMinutes = data?.overview.totals.totalMinutes ?? 0;
@@ -230,7 +207,7 @@ export default function StudyPage() {
   const maxMinutes = Math.max(1, ...daily14.map((day) => day.minutes));
   const total14 = daily14.reduce((sum, day) => sum + day.minutes, 0);
   const heat = data ? data.overview.daily.slice(-84) : [];
-  const heatMax = Math.max(1, ...heat.map((day) => day.minutes));
+  const heatMax = Math.max(0, ...heat.map((day) => day.minutes));
   const heatChecked = heat.filter((day) => day.checkedIn).length;
   const todayDate = heat.length ? heat[heat.length - 1].date : "";
   const openWeak = data ? data.weak.filter((point) => point.status === "open") : [];
@@ -325,37 +302,6 @@ export default function StudyPage() {
 
       {data && (
         <>
-          {/* 概览统计条 */}
-          <div
-            className="ls-card"
-            style={{ display: "flex", alignItems: "stretch", padding: "14px 0", flexWrap: "wrap", rowGap: 12 }}
-          >
-            <StatCard
-              icon={<IconFlame size={17} stroke={1.9} />}
-              tone="amber"
-              label="连续打卡"
-              value={data.overview.streak}
-              unit="天"
-            />
-            <div style={{ width: 1, background: "var(--line)" }} />
-            <StatCard
-              icon={<IconClock size={17} stroke={1.9} />}
-              tone="brand"
-              label="累计学习"
-              value={durationValue}
-              decimals={durationDecimals}
-              unit={durationUnit}
-            />
-            <div style={{ width: 1, background: "var(--line)" }} />
-            <StatCard
-              icon={<IconNotebook size={17} stroke={1.9} />}
-              tone="rose"
-              label="待攻克薄弱点"
-              value={openWeak.length}
-              unit="个"
-            />
-          </div>
-
           {data.overdue.length > 0 && (
             <div className="ls-banner">
               <IconAlertTriangle size={17} stroke={1.9} />
@@ -373,14 +319,13 @@ export default function StudyPage() {
             </div>
           )}
 
-          {/* 今日 + 待处理 */}
-          <div className="ls-study-grid">
+          <div className="ls-study-grid daybook">
             <section className="ls-card ls-card-pad" style={{ display: "flex", flexDirection: "column" }}>
               <div className="ls-card-head">
                 <div>
                   <div className="ls-section-title">今日任务</div>
                   <div className="ls-section-sub">
-                    {todayTotal > 0 ? `已完成 ${todayDone} / ${todayTotal}` : "还没有今日计划"}
+                    {todayTotal > 0 ? `已完成 ${todayDone} / ${todayTotal}` : "按计划记录今天的进度"}
                   </div>
                 </div>
                 {todayTotal > 0 && (
@@ -484,8 +429,8 @@ export default function StudyPage() {
             <section className="ls-card ls-card-pad">
               <div className="ls-card-head">
                 <div>
-                  <div className="ls-section-title">待处理</div>
-                  <div className="ls-section-sub">错题、复习与薄弱点集中在这里</div>
+                  <div className="ls-section-title">温故</div>
+                  <div className="ls-section-sub">回到错题和待复习的知识点</div>
                 </div>
               </div>
 
@@ -499,7 +444,7 @@ export default function StudyPage() {
                       错题本
                     </span>
                     <span className="ls-pending-sub" style={{ display: "block" }}>
-                      {openMistakes > 0 ? "道待解决错题" : "暂时没有待解决错题"}
+                      {openMistakes > 0 ? "待解决的错题" : "暂时没有待解决错题"}
                     </span>
                   </span>
                   <span className="ls-pending-value">
@@ -517,7 +462,7 @@ export default function StudyPage() {
                       复习计划
                     </span>
                     <span className="ls-pending-sub" style={{ display: "block" }}>
-                      {pendingReviews > 0 ? "项待复习任务" : "今天没有待复习任务"}
+                      {pendingReviews > 0 ? "待复习的内容" : "今天没有待复习任务"}
                     </span>
                   </span>
                   <span className="ls-pending-value">{pendingReviews}</span>
@@ -547,7 +492,7 @@ export default function StudyPage() {
                   <div>
                     {handledWeak.length > 0
                       ? `已掌握或忽略 ${handledWeak.length} 个`
-                      : "打卡时顺手记下没吃透的地方吧"}
+                      : "打卡时可记录还没弄懂的知识点"}
                   </div>
                 </div>
               ) : (
@@ -597,7 +542,16 @@ export default function StudyPage() {
             </section>
           </div>
 
-          {/* 节奏 + 足迹 */}
+          <details className="study-record" open>
+            <summary>
+              <span>学习记录</span>
+              <dl className="study-totals">
+                <StudyTotal label="连续打卡" value={data.overview.streak} unit="天" />
+                <StudyTotal label="累计学习" value={durationValue} decimals={durationDecimals} unit={durationUnit} />
+                <StudyTotal label="待攻克薄弱点" value={openWeak.length} unit="个" />
+              </dl>
+              <IconArrowRight size={17} aria-hidden />
+            </summary>
           <div className="ls-study-grid">
             <section className="ls-card ls-card-pad" style={{ display: "flex", flexDirection: "column" }}>
               <div className="ls-card-head">
@@ -689,6 +643,7 @@ export default function StudyPage() {
               </div>
             </section>
           </div>
+          </details>
         </>
       )}
     </PageShell>

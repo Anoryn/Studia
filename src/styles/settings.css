@@ -1,25 +1,18 @@
-/* ==========================================================================
-   设置中心（新版）
-   目标：接近 Apple / 豆包 / Linear 设置的克制层级：左侧纯文字导航、右侧分组卡片，
-   减少渐变、描边和嵌套卡片，让设置项本身成为视觉主角。
-   ========================================================================== */
+/* Preferences use a section index and a single column of settings. */
 
 .ls-settings-layout {
-  display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
-  gap: 28px;
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
 }
 
 .ls-settings-nav {
-  position: sticky;
-  top: 20px;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-wrap: wrap;
+  gap: 6px 22px;
   padding: 0;
   background: transparent;
-  border: 0;
+  border-bottom: 1px solid var(--line);
   border-radius: 0;
 }
 
@@ -27,10 +20,10 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
-  padding: 9px 12px;
+  width: auto;
+  padding: 10px 4px 12px;
   border: 0;
-  border-radius: 10px;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--ink-2);
   font-family: inherit;
@@ -43,12 +36,11 @@
     color var(--dur-2) var(--ease-out);
 }
 .ls-settings-nav-item:hover {
-  background: var(--surface-2);
-  color: var(--ink);
+  color: var(--brand);
 }
 .ls-settings-nav-item.is-active {
-  background: var(--surface-2);
-  color: var(--ink);
+  border-bottom-color: var(--brand);
+  color: var(--brand);
   font-weight: 600;
 }
 .ls-settings-nav-icon {
@@ -79,26 +71,22 @@
 .ls-settings-content {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
   min-width: 0;
 }
 
 .ls-settings-content .ls-card {
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   border-color: var(--line);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+  box-shadow: none;
 }
 .ls-settings-content .ls-card-pad {
-  padding: 22px;
+  padding: clamp(16px, 3vw, 26px);
 }
 .ls-settings-content .ls-card-head {
   margin-bottom: 18px;
 }
-.ls-settings-content .ls-section-title {
-  font-size: 15px !important;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-}
+.ls-settings-content .ls-section-title { font: 680 21px/1.45 var(--display); }
 .ls-settings-content .ls-section-sub {
   font-size: 12.5px;
   line-height: 1.55;
@@ -225,8 +213,12 @@
   box-shadow: 0 0 0 1px var(--brand);
 }
 .ls-settings-content .ls-theme-preview {
-  height: 78px;
+  height: 88px;
+  background: var(--preview-art) center 56% / cover no-repeat;
 }
+.ls-settings-content .ls-theme-preview[data-k="light"] { --preview-art: url("/dawn.webp"); }
+.ls-settings-content .ls-theme-preview[data-k="dark"] { --preview-art: url("/dusk.webp"); }
+.ls-theme-preview .tp-bar, .ls-theme-preview .tp-row { display: none; }
 
 /* 个人资料 */
 .ls-profile-row {
@@ -653,28 +645,24 @@
 
 @media (max-width: 900px) {
   .ls-settings-layout {
-    grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
   .ls-settings-nav {
-    position: static;
-    flex-direction: row;
     overflow-x: auto;
-    padding: 4px;
-    gap: 4px;
-    background: var(--surface-2);
-    border-radius: 12px;
+    gap: 2px 14px;
   }
   .ls-settings-nav-item {
-    width: auto;
-    flex: 0 0 auto;
-    padding: 8px 11px;
-  }
-  .ls-settings-nav-item.is-active {
-    background: var(--surface);
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    padding: 8px 4px;
   }
   .ls-settings-content .ls-savebar {
     position: static;
   }
+}
+@media (max-width: 570px) {
+  .ls-settings-nav-item { font-size: 12px; gap: 5px; }
+  .ls-setting-row { flex-wrap: wrap; }
+  .ls-setting-row-main { min-width: min(145px, 100%); }
+  .ls-setting-row-control { flex-shrink: 1; }
+  .ls-settings-content .ls-card-head { flex-wrap: wrap; }
+  .ls-backup-row { grid-template-columns: minmax(0, 1fr) auto; }
 }

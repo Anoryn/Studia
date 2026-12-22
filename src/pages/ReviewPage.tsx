@@ -217,7 +217,7 @@ export default function ReviewPage() {
   return (
     <PageShell
       title="复习计划"
-      description="把要巩固的内容排进日程，到点回来看看，学过的不再忘"
+      description="按记忆程度评分，自动安排下一次复习。"
       actions={
         <>
           <Tooltip label="刷新">
@@ -348,14 +348,14 @@ export default function ReviewPage() {
                             </div>
                           )}
                           {!done && (
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                            <div className="review-rating">
                               <span className="ls-muted" style={{ fontSize: 12 }}>
-                                今天复习得怎么样：
+                                记得怎么样？
                               </span>
                               {RATING_META.map(({ value, label, hint }) => (
                                 <Tooltip key={value} label={hint}>
                                   <Button
-                                    size="compact-xs"
+                                    size="xs"
                                     variant="light"
                                     color={value === "again" ? "red" : value === "easy" ? "teal" : "brand"}
                                     disabled={busyId === item.id}
