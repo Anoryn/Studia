@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::{
     bm25::Bm25Index, config::SharedConfigs, db::Db, embedder::Embedder, generator::Generator,
-    reranker::Reranker, services::ServiceProbe, store::{ChunkStore, RetrievedChunk},
-    tokenizer::Tokenizer,
+    path_guard::PathGuard, reranker::Reranker, services::ServiceProbe,
+    store::{ChunkStore, RetrievedChunk}, tokenizer::Tokenizer,
 };
 
 /// BM25 倒排缓存条目：`version` 对齐 `ChunkStore::version`，知识库写入 / 删除后自动失效。
@@ -33,6 +33,8 @@ pub struct AppState {
     pub configs: SharedConfigs,
     /// BM25 缓存：键为归一化集合（None = 全库），按知识库版本号失效。
     pub bm25_cache: Arc<RwLock<HashMap<Option<String>, Bm25CacheEntry>>>,
+    /// 路径安全守卫：拦截对数据库本体、备份目录、系统目录的读写。
+    pub path_guard: Arc<PathGuard>,
 }
 
 impl AppState {
@@ -47,6 +49,8 @@ impl AppState {
         db: Db,
         configs: SharedConfigs,
     ) -> Self {
+        let path_guard = PathGuard::new(db.db_path(), db.backups_dir().as_deref());
+
         Self {
             store: Arc::new(store),
             embedder: Arc::new(embedder),
@@ -57,6 +61,7 @@ impl AppState {
             db: Arc::new(db),
             configs,
             bm25_cache: Arc::new(RwLock::new(HashMap::new())),
+            path_guard: Arc::new(path_guard),
         }
     }
 }

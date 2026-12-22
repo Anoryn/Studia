@@ -1,7 +1,7 @@
 //! 通用文本文件读写（需登录）：前端「导出会话为 Markdown」写文件、错题 CSV 导入读文件。
-//! 路径由用户在系统文件对话框里选定，这里只做大小与可读写校验。
+//! 路径由用户在系统文件对话框里选定；经 PathGuard 校验后保留自选能力，同时拦截危险目标。
 
-use axum::{routing::post, Json, Router};
+use axum::{extract::State, routing::post, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -26,22 +26,12 @@ pub struct WriteRequest {
     pub content: String,
 }
 
-fn checked_path(path: &str) -> Result<std::path::PathBuf, AppError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::bad_request("文件路径不能为空"));
-    }
-    if trimmed.len() > 1024 {
-        return Err(AppError::bad_request("文件路径过长"));
-    }
-    Ok(std::path::PathBuf::from(trimmed))
-}
-
 async fn write_text(
     _: AuthUser,
+    State(state): State<AppState>,
     Json(request): Json<WriteRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let path = checked_path(&request.path)?;
+    let path = state.path_guard.check_text_path(&request.path)?;
     if request.content.len() > MAX_TEXT_BYTES {
         return Err(AppError::bad_request("内容超过 4 MB 限制"));
     }
@@ -65,8 +55,12 @@ async fn write_text(
     })))
 }
 
-async fn read_text(_: AuthUser, Json(request): Json<PathRequest>) -> Result<Json<Value>, AppError> {
-    let path = checked_path(&request.path)?;
+async fn read_text(
+    _: AuthUser,
+    State(state): State<AppState>,
+    Json(request): Json<PathRequest>,
+) -> Result<Json<Value>, AppError> {
+    let path = state.path_guard.check_text_path(&request.path)?;
     let content = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let meta = std::fs::metadata(&path).map_err(|error| format!("读取失败：{error}"))?;
         if meta.len() as usize > MAX_TEXT_BYTES {
@@ -88,9 +82,11 @@ mod tests {
     #[tokio::test]
     async fn write_then_read_roundtrip() {
         let auth = crate::test_util::test_auth_user();
+        let state = crate::test_util::test_state();
         let path = std::env::temp_dir().join(format!("studia-files-{}.md", db_id()));
         let Json(saved) = write_text(
             auth.clone(),
+            State(state.clone()),
             Json(WriteRequest {
                 path: path.display().to_string(),
                 content: "你好\n第二行".to_string(),
@@ -101,6 +97,7 @@ mod tests {
         assert_eq!(saved["message"], "已保存");
         let Json(read) = read_text(
             auth.clone(),
+            State(state.clone()),
             Json(PathRequest { path: path.display().to_string() }),
         )
         .await
@@ -108,12 +105,13 @@ mod tests {
         assert_eq!(read["content"], "你好\n第二行");
         let _ = std::fs::remove_file(&path);
 
-        let empty = read_text(auth.clone(), Json(PathRequest { path: "  ".into() }))
+        let empty = read_text(auth.clone(), State(state.clone()), Json(PathRequest { path: "  ".into() }))
             .await
             .unwrap_err();
         assert!(matches!(empty, AppError::BadRequest(_)));
         let missing = read_text(
-            auth,
+            auth.clone(),
+            State(state.clone()),
             Json(PathRequest {
                 path: std::env::temp_dir().join("studia-not-exists-12345.txt").display().to_string(),
             }),

@@ -20,6 +20,7 @@ mod ingest;
 mod llm;
 mod mistake;
 mod paths;
+mod path_guard;
 mod query;
 mod rank;
 mod reranker;

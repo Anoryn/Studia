@@ -421,6 +421,11 @@ impl Db {
         f(&guard).map_err(anyhow::Error::new)
     }
 
+    /// 数据库文件路径（内存库返回 None）。路径守卫据此拦截对数据库本体的覆盖。
+    pub fn db_path(&self) -> Option<&Path> {
+        self.path.as_ref().map(|path| path.as_path())
+    }
+
     /// 自动备份所在目录（内存库返回 None）。
     pub fn backups_dir(&self) -> Option<PathBuf> {
         self.path.as_ref().map(|path| backup_dir_for(path))
