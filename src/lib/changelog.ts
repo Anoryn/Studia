@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.6",
+    date: "2026-12-22",
+    title: "设置页精简与账号页优化",
+    summary: "移除面向内部的模型配置界面，重新整理个人资料、修改密码和注销账号。",
+    highlights: [
+      "不再展示模型服务地址、模型名和 API Key 配置",
+      "关于页去掉模型配置清单，只保留版本、更新公告与使用引导",
+      "个人资料、修改密码、注销账号分区更清晰，操作按钮对齐更整齐",
+    ],
+  },
+  {
     version: "1.0.5",
     date: "2026-12-22",
     title: "设置页信息精简",

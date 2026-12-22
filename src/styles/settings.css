@@ -235,6 +235,63 @@
   gap: 12px;
   flex-wrap: wrap;
 }
+.ls-account-profile {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.ls-account-profile-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.ls-account-profile-form {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.ls-account-profile-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 修改密码与注销 */
+.ls-password-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.ls-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.ls-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.ls-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .ls-password-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .ls-profile-avatar {
   width: 40px;
   height: 40px;

@@ -1,5 +1,4 @@
 import {
-  ActionIcon,
   Alert,
   Button,
   Modal,
@@ -7,16 +6,13 @@ import {
   PasswordInput,
   Switch,
   TextInput,
-  Tooltip,
   useComputedColorScheme,
   useMantineColorScheme,
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import {
   IconAlertCircle,
-  IconBrain,
   IconCheck,
-  IconChecklist,
   IconCloudDown,
   IconDatabase,
   IconDownload,
@@ -29,23 +25,14 @@ import {
   IconTrash,
   IconUpload,
   IconUser,
-  IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
 import { SkeletonCard } from "../components/Skeleton";
 import UpdateDialog from "../components/UpdateDialog";
-import {
-  getServicesStatus,
-  getSettings,
-  reindexKnowledgeBase,
-  updateSettings,
-  type ServicesStatus,
-  type SettingsView,
-  type ServiceStatus,
-} from "../lib/api";
+import { getSettings, updateSettings, type SettingsView } from "../lib/api";
 import {
   changePassword,
   deleteAccount,
@@ -63,34 +50,7 @@ import { selectTopK, useSettingsStore } from "../stores/settingsStore";
 import { TOP_K_MAX, TOP_K_MIN } from "../types/settings";
 import "../styles/settings.css";
 
-type RoleKey = "chat" | "embed" | "rerank";
-type TabKey = "model" | "general" | "data" | "account" | "about";
-
-interface RoleForm {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-}
-
-type FormState = Record<RoleKey, RoleForm>;
-
-const ROLE_META: {
-  key: RoleKey;
-  label: string;
-  hint: string;
-  icon: typeof IconSparkles;
-  tone: "brand" | "sky" | "amber";
-}[] = [
-  { key: "chat", label: "对话模型", hint: "知识库问答、AI 答疑、学习诊断", icon: IconSparkles, tone: "brand" },
-  { key: "embed", label: "嵌入模型", hint: "文档切块向量化（1024 维）", icon: IconBrain, tone: "sky" },
-  { key: "rerank", label: "重排模型", hint: "召回结果精细排序", icon: IconChecklist, tone: "amber" },
-];
-
-const EMPTY_FORM: FormState = {
-  chat: { baseUrl: "", model: "", apiKey: "" },
-  embed: { baseUrl: "", model: "", apiKey: "" },
-  rerank: { baseUrl: "", model: "", apiKey: "" },
-};
+type TabKey = "general" | "data" | "account" | "about";
 
 const SAVED_NOTIFICATION_ID = "settings-saved";
 
@@ -106,23 +66,6 @@ function backupLabel(name: string): string {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function formFromSettings(settings: SettingsView): FormState {
-  return {
-    chat: { baseUrl: settings.model.chat.baseUrl, model: settings.model.chat.model, apiKey: "" },
-    embed: { baseUrl: settings.model.embed.baseUrl, model: settings.model.embed.model, apiKey: "" },
-    rerank: { baseUrl: settings.model.rerank.baseUrl, model: settings.model.rerank.model, apiKey: "" },
-  };
-}
-
-function StatusDot({ ok }: { ok: boolean }) {
-  return (
-    <span
-      className="ls-status-dot"
-      style={{ background: ok ? "var(--ok)" : "var(--danger)" }}
-    />
-  );
 }
 
 function SectionCard({
@@ -153,14 +96,13 @@ function SectionCard({
 }
 
 const TABS: { key: TabKey; label: string; icon: typeof IconSparkles }[] = [
-  { key: "model", label: "模型与 API", icon: IconSparkles },
   { key: "general", label: "通用", icon: IconSun },
   { key: "data", label: "数据与备份", icon: IconDatabase },
   { key: "account", label: "账号与安全", icon: IconUser },
   { key: "about", label: "关于与更新", icon: IconInfoCircle },
 ];
 
-/** 设置中心：模型服务 / 通用 / 数据 / 账号 / 关于与更新。tab 写入 URL（?tab=model|general|data|account|about）。 */
+/** 设置中心：通用 / 数据 / 账号 / 关于与更新。tab 写入 URL（?tab=general|data|account|about）。 */
 export default function SettingsPage() {
   const navigate = useNavigate();
   const token = useAuthStore((state) => state.token);
@@ -168,28 +110,14 @@ export default function SettingsPage() {
   const [params, setParams] = useSearchParams();
   const tabParam = params.get("tab");
   const tab: TabKey =
-    tabParam === "general" ||
-    tabParam === "data" ||
-    tabParam === "account" ||
-    tabParam === "about"
+    tabParam === "data" || tabParam === "account" || tabParam === "about"
       ? tabParam
-      : "model";
+      : "general";
 
   const [settings, setSettings] = useState<SettingsView | null>(null);
-  const [form, setForm] = useState<FormState>(EMPTY_FORM);
-  /** 已保存的 Key 需要清空时先打标记，保存时显式发送 apiKey: ""（后端语义：清空 Key）。 */
-  const [clearKeys, setClearKeys] = useState<Record<RoleKey, boolean>>({
-    chat: false,
-    embed: false,
-    rerank: false,
-  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
 
-  const [services, setServices] = useState<ServicesStatus | null>(null);
-  const [servicesLoading, setServicesLoading] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
 
@@ -202,7 +130,6 @@ export default function SettingsPage() {
   const [showAllBackups, setShowAllBackups] = useState(false);
   const [backupLoading, setBackupLoading] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
-  const [reindexing, setReindexing] = useState(false);
   const [nickname, setNickname] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -277,8 +204,6 @@ export default function SettingsPage() {
     try {
       const data = await getSettings();
       setSettings(data);
-      setForm(formFromSettings(data));
-      setClearKeys({ chat: false, embed: false, rerank: false });
       setStudyEnabled(data.study.remindersEnabled);
       setReminderTime(data.study.reminderTime);
       setFocusMinutes(data.study.focusMinutes);
@@ -288,23 +213,6 @@ export default function SettingsPage() {
       setLoading(false);
     }
   }, []);
-
-  const loadServices = useCallback(async () => {
-    setServicesLoading(true);
-    try {
-      setServices(await getServicesStatus());
-    } catch {
-      // 探活失败保留上一次结果
-    } finally {
-      setServicesLoading(false);
-    }
-  }, []);
-
-  const refreshAll = useCallback(() => {
-    void loadSettings();
-    void loadServices();
-    notifications.show({ id: SAVED_NOTIFICATION_ID, message: "已重新检测模型服务" });
-  }, [loadSettings, loadServices]);
 
   const loadBackups = useCallback(async () => {
     if (!token) return;
@@ -318,24 +226,6 @@ export default function SettingsPage() {
       setBackupLoading(false);
     }
   }, [token]);
-
-  /** 换过嵌入模型后用新模型重算全部切片向量。 */
-  const reindexKb = async () => {
-    setReindexing(true);
-    try {
-      const result = await reindexKnowledgeBase();
-      notifications.show({
-        id: SAVED_NOTIFICATION_ID,
-        message: `${result.message}（共 ${result.chunks} 个切片）`,
-        color: "green",
-      });
-      await loadSettings();
-    } catch (err) {
-      notifications.show({ message: `重建向量索引失败：${describe(err)}`, color: "red" });
-    } finally {
-      setReindexing(false);
-    }
-  };
 
   const saveProfile = async () => {
     const value = nickname.trim();
@@ -503,8 +393,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     void loadSettings();
-    void loadServices();
-  }, [loadSettings, loadServices]);
+  }, [loadSettings]);
 
   useEffect(() => {
     setNickname(user?.nickname ?? "");
@@ -530,115 +419,11 @@ export default function SettingsPage() {
     };
   }, []);
 
-  const dirty = useMemo(() => {
-    if (!settings) return false;
-    return ROLE_META.some(({ key }) => {
-      const current = settings.model[key];
-      const next = form[key];
-      return (
-        next.baseUrl.trim() !== current.baseUrl ||
-        next.model.trim() !== current.model ||
-        next.apiKey.trim() !== "" ||
-        clearKeys[key]
-      );
-    });
-  }, [settings, form, clearKeys]);
-
-  const updateRole = (key: RoleKey, patch: Partial<RoleForm>) => {
-    setForm((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }));
-  };
-
-  const updateApiKey = (key: RoleKey, value: string) => {
-    setClearKeys((prev) => ({ ...prev, [key]: false }));
-    updateRole(key, { apiKey: value });
-  };
-
-  const toggleClearKey = (key: RoleKey) => {
-    setClearKeys((prev) => ({ ...prev, [key]: !prev[key] }));
-    updateRole(key, { apiKey: "" });
-  };
-
-  const save = async () => {
-    setSaving(true);
-    setFormError(null);
-    try {
-      const keyPayload = (key: RoleKey) => {
-        const entered = form[key].apiKey.trim();
-        if (entered !== "") return { apiKey: entered };
-        if (clearKeys[key]) return { apiKey: "" };
-        return {};
-      };
-      const payload = {
-        chat: {
-          baseUrl: form.chat.baseUrl.trim(),
-          model: form.chat.model.trim(),
-          ...keyPayload("chat"),
-        },
-        embed: {
-          baseUrl: form.embed.baseUrl.trim(),
-          model: form.embed.model.trim(),
-          ...keyPayload("embed"),
-        },
-        rerank: {
-          baseUrl: form.rerank.baseUrl.trim(),
-          model: form.rerank.model.trim(),
-          ...keyPayload("rerank"),
-        },
-      };
-      const next = await updateSettings(payload);
-      setSettings(next);
-      setForm(formFromSettings(next));
-      setClearKeys({ chat: false, embed: false, rerank: false });
-      notifications.show({
-        id: SAVED_NOTIFICATION_ID,
-        message: "模型配置已保存并立即生效",
-        color: "green",
-      });
-      await loadServices();
-    } catch (err) {
-      setFormError(describe(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const fillDefaults = () => {
-    if (!settings) return;
-    setForm({
-      chat: { ...settings.defaults.chat, apiKey: "" },
-      embed: { ...settings.defaults.embed, apiKey: "" },
-      rerank: { ...settings.defaults.rerank, apiKey: "" },
-    });
-    notifications.show({
-      id: SAVED_NOTIFICATION_ID,
-      message: "已填入默认地址与模型名，记得点击「保存并生效」",
-    });
-  };
-
-  const serviceFor = (key: RoleKey): ServiceStatus | undefined => services?.[key];
-  const allReachable =
-    !!services && services.chat.reachable && services.embed.reachable && services.rerank.reachable;
-  const envLocked = settings?.server.envLocked ?? [];
-
   return (
     <PageShell
       title="设置"
-      description="模型服务、使用偏好、数据与账号"
+      description="使用偏好、数据备份、账号与更新"
       maxWidth={1080}
-      actions={
-        <Tooltip label="重新检测模型服务">
-          <ActionIcon
-            variant="default"
-            size={34}
-            radius={8}
-            aria-label="重新检测模型服务"
-            loading={servicesLoading}
-            onClick={refreshAll}
-          >
-            <IconRefresh size={16} stroke={1.8} />
-          </ActionIcon>
-        </Tooltip>
-      }
     >
       {loading && (
         <div className="ls-stack" aria-busy="true" aria-label="加载设置">
@@ -681,215 +466,6 @@ export default function SettingsPage() {
             </aside>
 
             <div className="ls-settings-content">
-
-          {/* ============ 模型与 API ============ */}
-          {tab === "model" && (
-            <>
-              {/* 模型服务状态摘要（只在本页显示，避免在其他设置分区占位） */}
-              <div className="ls-settings-banner" data-ok={allReachable}>
-                <span
-                  className="ls-soft"
-                  data-tone={allReachable ? "green" : "orange"}
-                  style={{ width: 36, height: 36 }}
-                >
-                  {allReachable ? <IconCheck size={18} stroke={2.4} /> : <IconAlertCircle size={18} />}
-                </span>
-                <div className="ls-settings-banner-main">
-                  <div className="ls-settings-banner-title">
-                    {allReachable
-                      ? "模型服务一切正常"
-                      : services
-                        ? "有模型服务未连接"
-                        : "正在检测模型服务…"}
-                  </div>
-                  <div className="ls-settings-banner-sub">
-                    {allReachable
-                      ? "对话、嵌入、重排三类服务均已就绪"
-                      : "可在下方修改服务地址，或改用任意外部 OpenAI 兼容 API"}
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                  {ROLE_META.map(({ key, label }) => {
-                    const reachable = serviceFor(key)?.reachable ?? false;
-                    return (
-                      <span key={key} className="ls-status" data-tone={reachable ? "green" : "orange"}>
-                        <StatusDot ok={reachable} />
-                        {label}
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {!token && (
-                <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                    <span>修改模型配置需要先登录本地账号（防止本机网页篡改）；当前仅可查看。</span>
-                    <Button
-                      size="compact-xs"
-                      variant="light"
-                      color="orange"
-                      onClick={() => navigate("/login", { state: { from: "/settings" } })}
-                    >
-                      去登录
-                    </Button>
-                  </div>
-                </Alert>
-              )}
-
-              {envLocked.length > 0 && (
-                <Alert color="blue" variant="light" icon={<IconAlertCircle size={16} />}>
-                  部分模型配置当前由系统环境接管，本页保存的值不会覆盖它们。
-                </Alert>
-              )}
-
-              {formError && (
-                <Alert color="red" variant="light" icon={<IconAlertCircle size={16} />}>
-                  {formError}
-                </Alert>
-              )}
-
-              {settings.knowledge.embedStale && (
-                <Alert
-                  color="orange"
-                  variant="light"
-                  icon={<IconAlertCircle size={16} />}
-                  title="嵌入模型已更换，向量索引需要重建"
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                    <span>
-                      知识库现有的 {settings.knowledge.chunks} 个切片向量是用之前的嵌入模型生成的，与新配置不一致；不重建的话检索结果会明显变差。重建会用新模型重新计算全部向量，期间请不要关闭应用。
-                    </span>
-                    <Button
-                      size="compact-sm"
-                      variant="light"
-                      color="orange"
-                      loading={reindexing}
-                      disabled={!token || reindexing}
-                      onClick={() => void reindexKb()}
-                    >
-                      重建向量索引
-                    </Button>
-                  </div>
-                </Alert>
-              )}
-
-              <section className="ls-card" style={{ overflow: "hidden" }}>
-                {ROLE_META.map(({ key, label, hint, icon: Icon, tone }) => {
-                  const view = settings.model[key];
-                  const status = serviceFor(key);
-                  const reachable = status?.reachable ?? false;
-                  return (
-                    <div key={key} className="ls-service-row">
-                      <div className="ls-service-head">
-                        <span className="ls-soft" data-tone={tone}>
-                          <Icon size={18} stroke={1.9} />
-                        </span>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div className="ls-service-name">{label}</div>
-                          <div className="ls-service-hint">{hint}</div>
-                        </div>
-                        <span className="ls-status" data-tone={reachable ? "green" : "red"}>
-                          <StatusDot ok={reachable} />
-                          {reachable ? "已连接" : "未连接"}
-                        </span>
-                      </div>
-
-                      <div className="ls-service-fields">
-                        <TextInput
-                          label="服务地址（Base URL）"
-                          placeholder="http://127.0.0.1:9931/v1"
-                          value={form[key].baseUrl}
-                          onChange={(event) => updateRole(key, { baseUrl: event.currentTarget.value })}
-                          disabled={!token}
-                        />
-                        <TextInput
-                          label="模型名"
-                          placeholder={settings.defaults[key].model}
-                          value={form[key].model}
-                          onChange={(event) => updateRole(key, { model: event.currentTarget.value })}
-                          disabled={!token}
-                        />
-                        <TextInput
-                          label="API Key"
-                          type="password"
-                          autoComplete="off"
-                          placeholder={
-                            clearKeys[key]
-                              ? "保存后将清空已保存的 Key（点击右侧 × 可取消）"
-                              : view.hasApiKey
-                                ? "已保存，留空保持不变"
-                                : "未设置，可留空"
-                          }
-                          value={form[key].apiKey}
-                          onChange={(event) => updateApiKey(key, event.currentTarget.value)}
-                          disabled={!token}
-                          rightSection={
-                            view.hasApiKey && token ? (
-                              <Tooltip label={clearKeys[key] ? "取消清空" : "清空已保存的 Key"}>
-                                <ActionIcon
-                                  variant="subtle"
-                                  size="sm"
-                                  radius="sm"
-                                  color={clearKeys[key] ? "orange" : "gray"}
-                                  aria-label={clearKeys[key] ? "取消清空 API Key" : "清空已保存的 API Key"}
-                                  onClick={() => toggleClearKey(key)}
-                                >
-                                  <IconX size={13} stroke={1.9} />
-                                </ActionIcon>
-                              </Tooltip>
-                            ) : undefined
-                          }
-                        />
-                      </div>
-
-                      {status && !reachable && (
-                        <div style={{ fontSize: 12, color: "var(--danger)", marginTop: 8 }}>
-                          当前地址暂时连不上，请确认服务已启动，或换成可用的外部 OpenAI 兼容 API。
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </section>
-
-              <div className="ls-savebar">
-                <div className="ls-savebar-state">
-                  <StatusDot ok={!dirty} />
-                  {dirty ? "有未保存的修改" : "所有更改已保存"}
-                </div>
-                <div className="ls-savebar-actions">
-                  <Button variant="subtle" size="sm" onClick={fillDefaults} disabled={!token}>
-                    填入默认值
-                  </Button>
-                  <Button
-                    variant="default"
-                    size="sm"
-                    disabled={!dirty || saving}
-                    onClick={() => {
-                      if (!settings) return;
-                      setForm(formFromSettings(settings));
-                      setClearKeys({ chat: false, embed: false, rerank: false });
-                    }}
-                  >
-                    撤销
-                  </Button>
-                  <Button
-                    size="sm"
-                    loading={saving}
-                    disabled={!token || !dirty}
-                    onClick={() => void save()}
-                  >
-                    保存并生效
-                  </Button>
-                </div>
-              </div>
-
-              <div className="ls-muted" style={{ textAlign: "center" }}>
-                配置保存在本机并立即生效，下次启动沿用 · API Key 只保存在本机，不会在界面回显
-              </div>
-            </>
-          )}
 
           {/* ============ 检索与外观 ============ */}
           {tab === "general" && (
@@ -1109,10 +685,12 @@ export default function SettingsPage() {
             <>
               {!token && (
                 <SectionCard title="账号与安全" subtitle="登录后可修改个人资料、密码，或管理账号">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                  <div className="ls-empty-row">
                     <span className="ls-muted">当前未登录，登录后可以使用个人资料与账号安全功能。</span>
                     <Button
+                      radius="xl"
                       size="sm"
+                      px={18}
                       onClick={() => navigate("/login", { state: { from: "/settings?tab=account" } })}
                     >
                       去登录
@@ -1122,109 +700,107 @@ export default function SettingsPage() {
               )}
 
               {token && (
-                <SectionCard
-                  title="个人资料"
-                  subtitle="修改本地账号的显示昵称，侧栏与账号菜单立即更新"
-                >
-                  <div className="ls-profile-row">
-                    <span className="ls-profile-avatar">
-                      {(nickname.trim() || user?.username || "S").slice(0, 1).toUpperCase()}
-                    </span>
-                    <div className="ls-profile-info">
-                      <div className="ls-profile-name">{nickname.trim() || user?.username || "未命名"}</div>
-                      <div className="ls-profile-sub">登录账号：{user?.username ?? "—"}</div>
-                    </div>
-                    <TextInput
-                      placeholder="输入新的昵称"
-                      maxLength={24}
-                      value={nickname}
-                      onChange={(event) => setNickname(event.currentTarget.value)}
-                      w={220}
-                    />
-                    <Button
-                      radius="xl"
-                      size="sm"
-                      px={16}
-                      loading={savingProfile}
-                      disabled={!nickname.trim() || nickname.trim() === (user?.nickname ?? "")}
-                      onClick={() => void saveProfile()}
-                    >
-                      保存
-                    </Button>
-                  </div>
-                </SectionCard>
-              )}
-
-              {token && (
-                <SectionCard
-                  title="账号安全"
-                  subtitle="修改登录密码，或注销账号并清空该账号的全部数据"
-                >
-                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
-                    <PasswordInput
-                      label="当前密码"
-                      autoComplete="current-password"
-                      value={oldPassword}
-                      onChange={(event) => setOldPassword(event.currentTarget.value)}
-                      w={190}
-                    />
-                    <PasswordInput
-                      label="新密码"
-                      placeholder="至少 6 位"
-                      autoComplete="new-password"
-                      value={newPassword}
-                      onChange={(event) => setNewPassword(event.currentTarget.value)}
-                      w={190}
-                    />
-                    <PasswordInput
-                      label="确认新密码"
-                      autoComplete="new-password"
-                      value={confirmPassword}
-                      onChange={(event) => setConfirmPassword(event.currentTarget.value)}
-                      w={190}
-                    />
-                    <Button
-                      variant="light"
-                      size="sm"
-                      loading={changingPassword}
-                      disabled={!oldPassword || !newPassword || !confirmPassword}
-                      onClick={() => void submitPassword()}
-                    >
-                      修改密码
-                    </Button>
-                  </div>
-                  <div
-                    style={{
-                      marginTop: 16,
-                      paddingTop: 14,
-                      borderTop: "1px solid rgba(127,127,127,0.18)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>注销账号</div>
-                      <div className="ls-muted" style={{ fontSize: 12 }}>
-                        删除账号及该账号下的学习计划、打卡、错题、消息与对话记录，不可恢复。
+                <>
+                  <SectionCard title="个人资料" subtitle="修改本地账号的显示昵称">
+                    <div className="ls-account-profile">
+                      <div className="ls-account-profile-head">
+                        <span className="ls-profile-avatar">
+                          {(nickname.trim() || user?.username || "S").slice(0, 1).toUpperCase()}
+                        </span>
+                        <div className="ls-profile-info">
+                          <div className="ls-profile-name">{nickname.trim() || user?.username || "未命名"}</div>
+                          <div className="ls-profile-sub">登录账号：{user?.username ?? "—"}</div>
+                        </div>
+                      </div>
+                      <div className="ls-account-profile-form">
+                        <div className="ls-setting-row-main">
+                          <div className="ls-setting-row-title">显示昵称</div>
+                          <div className="ls-setting-row-desc">显示在侧边栏和账号菜单中，最多 24 个字符</div>
+                        </div>
+                        <div className="ls-account-profile-control">
+                          <TextInput
+                            placeholder="输入新的昵称"
+                            maxLength={24}
+                            value={nickname}
+                            onChange={(event) => setNickname(event.currentTarget.value)}
+                            w={220}
+                          />
+                          <Button
+                            radius="xl"
+                            size="sm"
+                            px={18}
+                            loading={savingProfile}
+                            disabled={!nickname.trim() || nickname.trim() === (user?.nickname ?? "")}
+                            onClick={() => void saveProfile()}
+                          >
+                            保存
+                          </Button>
+                        </div>
                       </div>
                     </div>
-                    <Button
-                      variant="light"
-                      color="red"
-                      size="sm"
-                      leftSection={<IconTrash size={14} stroke={1.9} />}
-                      onClick={() => {
-                        setDeletePassword("");
-                        setDeleteOpen(true);
-                      }}
-                    >
-                      注销账号
-                    </Button>
-                  </div>
-                </SectionCard>
+                  </SectionCard>
+
+                  <SectionCard title="修改密码" subtitle="定期更换密码可以提升账号安全性">
+                    <div className="ls-password-grid">
+                      <PasswordInput
+                        label="当前密码"
+                        autoComplete="current-password"
+                        value={oldPassword}
+                        onChange={(event) => setOldPassword(event.currentTarget.value)}
+                      />
+                      <PasswordInput
+                        label="新密码"
+                        placeholder="至少 6 位"
+                        autoComplete="new-password"
+                        value={newPassword}
+                        onChange={(event) => setNewPassword(event.currentTarget.value)}
+                      />
+                      <PasswordInput
+                        label="确认新密码"
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={(event) => setConfirmPassword(event.currentTarget.value)}
+                      />
+                    </div>
+                    <div className="ls-form-actions">
+                      <Button
+                        radius="xl"
+                        size="sm"
+                        px={18}
+                        loading={changingPassword}
+                        disabled={!oldPassword || !newPassword || !confirmPassword}
+                        onClick={() => void submitPassword()}
+                      >
+                        修改密码
+                      </Button>
+                    </div>
+                  </SectionCard>
+
+                  <SectionCard title="注销账号" subtitle="注销后将无法恢复，请谨慎操作">
+                    <div className="ls-danger-row">
+                      <div className="ls-setting-row-main">
+                        <div className="ls-setting-row-title">永久删除账号</div>
+                        <div className="ls-setting-row-desc">
+                          账号下的学习计划、打卡、错题、消息与对话记录会一起删除。
+                        </div>
+                      </div>
+                      <Button
+                        variant="light"
+                        color="red"
+                        radius="xl"
+                        size="sm"
+                        px={16}
+                        leftSection={<IconTrash size={14} stroke={1.9} />}
+                        onClick={() => {
+                          setDeletePassword("");
+                          setDeleteOpen(true);
+                        }}
+                      >
+                        注销账号
+                      </Button>
+                    </div>
+                  </SectionCard>
+                </>
               )}
             </>
           )}
@@ -1410,40 +986,6 @@ export default function SettingsPage() {
                       </div>
                     </article>
                   ))}
-                </div>
-              </SectionCard>
-
-              <SectionCard title="当前配置" subtitle="保存的模型配置概览（不显示地址细节与密钥）">
-                <div className="ls-about-grid">
-                  {ROLE_META.map(({ key, label, icon: Icon, tone }) => (
-                    <div key={key} className="ls-about-item">
-                      <span className="ls-soft" data-tone={tone} style={{ width: 32, height: 32 }}>
-                        <Icon size={16} stroke={1.9} />
-                      </span>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 11.5, color: "var(--ink-3)", lineHeight: 1.3 }}>{label}</div>
-                        <div
-                          style={{ fontSize: 13, fontWeight: 600, color: "var(--ink)", marginTop: 2 }}
-                          title={settings.model[key].model}
-                        >
-                          <span
-                            style={{
-                              display: "block",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {settings.model[key].model}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                <div className="ls-muted" style={{ marginTop: 12 }}>
-                  配置状态：
-                  {settings.server.persisted ? "已保存到本机配置，重启后仍生效" : "使用默认配置（尚未在本页保存过）"}
                 </div>
               </SectionCard>
 

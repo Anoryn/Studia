@@ -1,7 +1,7 @@
 {
   "name": "studia",
   "private": true,
-  "version": "1.0.5",
+  "version": "1.0.6",
   "type": "module",
   "description": "Studia 本地 AI 学习桌面应用前端 (React 19 + Vite + Mantine + Tauri 2)",
   "scripts": {
