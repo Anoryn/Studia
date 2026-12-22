@@ -804,6 +804,15 @@ body::before {
   color: var(--ink-2);
   border-color: var(--line);
 }
+.ls-avatar {
+  overflow: hidden;
+}
+.ls-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
 
 /* ==========================================================================
    页面骨架

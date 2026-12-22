@@ -318,7 +318,9 @@ export default function Sidebar() {
                 ? withTip(
                     displayName,
                     <button type="button" className="ls-user" aria-label="账号菜单">
-                      <span className="ls-avatar">{initial}</span>
+                      <span className="ls-avatar">
+                        {user?.avatarUrl ? <img src={user.avatarUrl} alt="" /> : initial}
+                      </span>
                       <span className="ls-user-meta">
                         <span className="ls-user-name">{displayName}</span>
                         <span className="ls-user-sub">本地账号</span>

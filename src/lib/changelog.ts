@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.7",
+    date: "2026-12-22",
+    title: "个人资料支持更换头像",
+    summary: "移除修改密码区域，个人资料页改为头像与昵称编辑，并同步侧边栏头像。",
+    highlights: [
+      "不再展示当前密码和修改密码相关内容",
+      "支持选择本地图片设置头像，自动裁剪为正方形并压缩保存",
+      "支持恢复默认头像，昵称与头像保存后侧边栏立即更新",
+    ],
+  },
+  {
     version: "1.0.6",
     date: "2026-12-22",
     title: "设置页精简与账号页优化",

@@ -26,7 +26,7 @@ import {
   IconUpload,
   IconUser,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
@@ -34,7 +34,6 @@ import { SkeletonCard } from "../components/Skeleton";
 import UpdateDialog from "../components/UpdateDialog";
 import { getSettings, updateSettings, type SettingsView } from "../lib/api";
 import {
-  changePassword,
   deleteAccount,
   exportBackup,
   getAutostart,
@@ -68,6 +67,38 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 把用户选择的头像图片居中裁切并压缩成 256×256 的 JPEG data URL。 */
+async function prepareAvatar(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("请选择图片文件");
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error("图片不能超过 8 MB");
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("图片读取失败，请换一张图片"));
+      image.src = objectUrl;
+    });
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法处理图片");
+    const side = Math.min(image.naturalWidth, image.naturalHeight);
+    const sx = (image.naturalWidth - side) / 2;
+    const sy = (image.naturalHeight - side) / 2;
+    ctx.drawImage(image, sx, sy, side, side, 0, 0, size, size);
+    return canvas.toDataURL("image/jpeg", 0.86);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 function SectionCard({
   title,
   subtitle,
@@ -98,7 +129,7 @@ function SectionCard({
 const TABS: { key: TabKey; label: string; icon: typeof IconSparkles }[] = [
   { key: "general", label: "通用", icon: IconSun },
   { key: "data", label: "数据与备份", icon: IconDatabase },
-  { key: "account", label: "账号与安全", icon: IconUser },
+  { key: "account", label: "个人资料", icon: IconUser },
   { key: "about", label: "关于与更新", icon: IconInfoCircle },
 ];
 
@@ -131,7 +162,10 @@ export default function SettingsPage() {
   const [backupLoading, setBackupLoading] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [nickname, setNickname] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState("");
+  const [avatarBroken, setAvatarBroken] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
 
   // 学习偏好：提醒开关 / 每日提醒时间 / 打卡默认专注时长。
   const [studyEnabled, setStudyEnabled] = useState(true);
@@ -147,11 +181,7 @@ export default function SettingsPage() {
   const [restoring, setRestoring] = useState(false);
   const [exportingName, setExportingName] = useState<string | null>(null);
 
-  // 账号安全：修改密码 / 注销账号。
-  const [oldPassword, setOldPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [changingPassword, setChangingPassword] = useState(false);
+  // 注销账号确认。
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletePassword, setDeletePassword] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -229,18 +259,39 @@ export default function SettingsPage() {
 
   const saveProfile = async () => {
     const value = nickname.trim();
-    if (!value) return;
+    if (!value) {
+      notifications.show({ message: "昵称不能为空", color: "red" });
+      return;
+    }
     setSavingProfile(true);
     try {
-      await updateProfile({ nickname: value });
+      await updateProfile({ nickname: value, avatarUrl: avatarUrl.trim() });
       await useAuthStore.getState().refresh();
-      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "昵称已更新", color: "green" });
+      setAvatarBroken(false);
+      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "个人资料已更新", color: "green" });
     } catch (err) {
-      notifications.show({ message: `昵称保存失败：${describe(err)}`, color: "red" });
+      notifications.show({ message: `保存失败：${describe(err)}`, color: "red" });
     } finally {
       setSavingProfile(false);
     }
   };
+
+  const handleAvatarFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    try {
+      const next = await prepareAvatar(file);
+      setAvatarUrl(next);
+      setAvatarBroken(false);
+    } catch (err) {
+      notifications.show({ message: describe(err), color: "red" });
+    }
+  };
+
+  const profileDirty =
+    nickname.trim() !== (user?.nickname ?? "") ||
+    avatarUrl.trim() !== (user?.avatarUrl ?? "");
 
   const studyDirty =
     settings !== null &&
@@ -330,29 +381,6 @@ export default function SettingsPage() {
     }
   };
 
-  const submitPassword = async () => {
-    if (newPassword.length < 6) {
-      notifications.show({ message: "新密码至少 6 位", color: "red" });
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      notifications.show({ message: "两次输入的新密码不一致", color: "red" });
-      return;
-    }
-    setChangingPassword(true);
-    try {
-      const result = await changePassword(oldPassword, newPassword);
-      setOldPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      notifications.show({ id: SAVED_NOTIFICATION_ID, message: result.message, color: "green" });
-    } catch (err) {
-      notifications.show({ message: `修改密码失败：${describe(err)}`, color: "red" });
-    } finally {
-      setChangingPassword(false);
-    }
-  };
-
   const confirmDeleteAccount = async () => {
     setDeleting(true);
     try {
@@ -397,7 +425,9 @@ export default function SettingsPage() {
 
   useEffect(() => {
     setNickname(user?.nickname ?? "");
-  }, [user?.nickname]);
+    setAvatarUrl(user?.avatarUrl ?? "");
+    setAvatarBroken(false);
+  }, [user?.nickname, user?.avatarUrl]);
 
   useEffect(() => {
     if (tab === "data") void loadBackups();
@@ -680,13 +710,13 @@ export default function SettingsPage() {
             </>
           )}
 
-          {/* ============ 账号与安全 ============ */}
+          {/* ============ 个人资料 ============ */}
           {tab === "account" && (
             <>
               {!token && (
-                <SectionCard title="账号与安全" subtitle="登录后可修改个人资料、密码，或管理账号">
+                <SectionCard title="个人资料" subtitle="登录后可修改头像、显示昵称">
                   <div className="ls-empty-row">
-                    <span className="ls-muted">当前未登录，登录后可以使用个人资料与账号安全功能。</span>
+                    <span className="ls-muted">当前未登录，登录后可以查看和修改个人资料。</span>
                     <Button
                       radius="xl"
                       size="sm"
@@ -701,17 +731,64 @@ export default function SettingsPage() {
 
               {token && (
                 <>
-                  <SectionCard title="个人资料" subtitle="修改本地账号的显示昵称">
+                  <SectionCard title="个人资料" subtitle="保存后侧边栏与账号菜单会立即更新">
                     <div className="ls-account-profile">
-                      <div className="ls-account-profile-head">
-                        <span className="ls-profile-avatar">
-                          {(nickname.trim() || user?.username || "S").slice(0, 1).toUpperCase()}
-                        </span>
-                        <div className="ls-profile-info">
-                          <div className="ls-profile-name">{nickname.trim() || user?.username || "未命名"}</div>
-                          <div className="ls-profile-sub">登录账号：{user?.username ?? "—"}</div>
+                      <div className="ls-profile-avatar-row">
+                        <div className="ls-profile-avatar-preview">
+                          {avatarUrl && !avatarBroken ? (
+                            <img
+                              src={avatarUrl}
+                              alt="头像预览"
+                              onError={() => setAvatarBroken(true)}
+                            />
+                          ) : (
+                            <span>{(nickname.trim() || user?.username || "S").slice(0, 1).toUpperCase()}</span>
+                          )}
+                        </div>
+                        <div className="ls-profile-avatar-info">
+                          <div className="ls-setting-row-title">头像</div>
+                          <div className="ls-setting-row-desc">
+                            支持 JPG、PNG、WebP，选择后会自动裁剪为正方形
+                          </div>
+                          <div className="ls-profile-avatar-actions">
+                            <input
+                              ref={avatarInputRef}
+                              type="file"
+                              accept="image/*"
+                              hidden
+                              onChange={(event) => void handleAvatarFile(event)}
+                            />
+                            <Button
+                              variant="default"
+                              radius="xl"
+                              size="xs"
+                              px={14}
+                              onClick={() => avatarInputRef.current?.click()}
+                            >
+                              选择图片
+                            </Button>
+                            {avatarUrl && (
+                              <Button
+                                variant="subtle"
+                                radius="xl"
+                                size="xs"
+                                px={12}
+                                onClick={() => {
+                                  setAvatarUrl("");
+                                  setAvatarBroken(false);
+                                }}
+                              >
+                                恢复默认
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="ls-profile-account">
+                          <div className="ls-profile-account-name">{user?.username ?? "—"}</div>
+                          <div className="ls-setting-row-desc">登录账号</div>
                         </div>
                       </div>
+
                       <div className="ls-account-profile-form">
                         <div className="ls-setting-row-main">
                           <div className="ls-setting-row-title">显示昵称</div>
@@ -725,54 +802,24 @@ export default function SettingsPage() {
                             onChange={(event) => setNickname(event.currentTarget.value)}
                             w={220}
                           />
-                          <Button
-                            radius="xl"
-                            size="sm"
-                            px={18}
-                            loading={savingProfile}
-                            disabled={!nickname.trim() || nickname.trim() === (user?.nickname ?? "")}
-                            onClick={() => void saveProfile()}
-                          >
-                            保存
-                          </Button>
                         </div>
                       </div>
-                    </div>
-                  </SectionCard>
 
-                  <SectionCard title="修改密码" subtitle="定期更换密码可以提升账号安全性">
-                    <div className="ls-password-grid">
-                      <PasswordInput
-                        label="当前密码"
-                        autoComplete="current-password"
-                        value={oldPassword}
-                        onChange={(event) => setOldPassword(event.currentTarget.value)}
-                      />
-                      <PasswordInput
-                        label="新密码"
-                        placeholder="至少 6 位"
-                        autoComplete="new-password"
-                        value={newPassword}
-                        onChange={(event) => setNewPassword(event.currentTarget.value)}
-                      />
-                      <PasswordInput
-                        label="确认新密码"
-                        autoComplete="new-password"
-                        value={confirmPassword}
-                        onChange={(event) => setConfirmPassword(event.currentTarget.value)}
-                      />
-                    </div>
-                    <div className="ls-form-actions">
-                      <Button
-                        radius="xl"
-                        size="sm"
-                        px={18}
-                        loading={changingPassword}
-                        disabled={!oldPassword || !newPassword || !confirmPassword}
-                        onClick={() => void submitPassword()}
-                      >
-                        修改密码
-                      </Button>
+                      <div className="ls-account-profile-actions">
+                        <span className="ls-muted">
+                          {profileDirty ? "有未保存的修改" : "资料已是最新"}
+                        </span>
+                        <Button
+                          radius="xl"
+                          size="sm"
+                          px={18}
+                          loading={savingProfile}
+                          disabled={!profileDirty || !nickname.trim()}
+                          onClick={() => void saveProfile()}
+                        >
+                          保存修改
+                        </Button>
+                      </div>
                     </div>
                   </SectionCard>
 
