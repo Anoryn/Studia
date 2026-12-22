@@ -65,7 +65,7 @@ export async function installPendingUpdate(
   let total: number | undefined;
   onProgress({ phase: "downloading", downloaded: 0 });
 
-  await update.downloadAndInstall((event) => {
+  await update.download((event) => {
     if (event.event === "Started") {
       total = event.data.contentLength;
       onProgress({ phase: "downloading", downloaded, total, percent: 0 });
@@ -88,6 +88,23 @@ export async function installPendingUpdate(
       });
     }
   });
+
+  // 安装前先停掉本机后端与模型进程：Windows 上它们会锁住 server.exe，导致安装包无法覆盖文件。
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("prepare_for_update");
+  } catch {
+    // 旧版壳没有该 command 时继续尝试安装（安装包自身也有兜底清理）。
+  }
+
+  onProgress({
+    phase: "installing",
+    downloaded,
+    ...(total !== undefined ? { total } : {}),
+    percent: 100,
+  });
+
+  await update.install();
 
   pendingUpdate = null;
   onProgress({

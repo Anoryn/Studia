@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.4",
+    date: "2026-12-22",
+    title: "修复更新时 server.exe 被占用",
+    summary: "解决应用内更新安装时旧版本后端仍在运行、导致安装包无法覆盖 server.exe 的问题。",
+    highlights: [
+      "安装更新前自动结束本机后端与模型进程，释放 server.exe 文件占用",
+      "安装包覆盖安装前补充兜底清理，旧版本升级也能顺利完成",
+      "更新完成后自动重启，不需要手动关闭应用",
+    ],
+  },
+  {
     version: "1.0.3",
     date: "2026-12-22",
     title: "全新 Logo 与项目清理",

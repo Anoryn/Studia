@@ -466,6 +466,27 @@ fn stop_children(children: &mut Vec<Child>) {
     }
 }
 
+/// 安装更新前由前端调用：先结束本壳拉起的 server.exe 与模型进程，
+/// 否则 Windows 安装包覆盖安装目录里的 server.exe 时会报「无法打开要写入的文件」。
+#[tauri::command]
+fn prepare_for_update(
+    backend: tauri::State<'_, BackendProcess>,
+    models: tauri::State<'_, ModelProcesses>,
+) {
+    if let Ok(mut guard) = backend.0.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("[studia] backend stopped for update");
+        }
+    }
+    if let Ok(mut guard) = models.0.lock() {
+        stop_children(&mut guard);
+    }
+    // 给 Windows 一点时间释放 exe 文件句柄，再让安装程序覆盖文件。
+    std::thread::sleep(Duration::from_millis(350));
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -520,6 +541,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![prepare_for_update])
         .setup(move |app| {
             let app_dir = std::env::current_exe()
                 .ok()
