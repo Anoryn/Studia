@@ -13,6 +13,16 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.8",
+    date: "2026-12-22",
+    title: "消除输入框聚焦时的框中框",
+    summary: "修复输入框点击聚焦时出现双层描边的问题，焦点反馈统一由外层卡片提供。",
+    highlights: [
+      "抵消输入框自身的焦点描边与光环，聚焦时不再出现框中框",
+      "聚焦反馈统一由外层卡片提供，边框与高亮更干净一致",
+    ],
+  },
+  {
     version: "1.0.7",
     date: "2026-12-22",
     title: "个人资料支持更换头像",
