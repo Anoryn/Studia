@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.3",
+    date: "2026-12-22",
+    title: "全新 Logo 与项目清理",
+    summary: "换上新的书本星芒 Logo，并清理仓库中与程序无关的文件。",
+    highlights: [
+      "全新品牌 Logo：摊开的书页托起星芒，应用内品牌标、桌面图标、托盘图标与网页图标同步更新",
+      "清理 AI 概念稿、预览图、品牌说明和本地构建产物，仓库只保留代码与必要图标资源",
+      "品牌标改为自带渐变底，适配浅色与深色界面",
+    ],
+  },
+  {
     version: "1.0.2",
     date: "2026-12-22",
     title: "更新说明更清楚",

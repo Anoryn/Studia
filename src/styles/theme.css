@@ -560,14 +560,14 @@ body::before {
   flex-shrink: 0;
 }
 .ls-brand-mark {
+  /* 品牌标自带靛蓝渐变底（BrandMark 内联 SVG），这里只负责尺寸与对齐 */
   width: 26px;
   height: 26px;
-  border-radius: 8px;
-  display: grid;
+  display: inline-grid;
   place-items: center;
-  background: var(--brand);
-  color: var(--on-brand);
   flex-shrink: 0;
+  line-height: 0;
+  vertical-align: middle;
 }
 .ls-brand-name {
   font-size: 14.5px;
@@ -1222,11 +1222,6 @@ body::before {
 .ls-chat-empty-mark {
   width: 44px;
   height: 44px;
-  border-radius: 12px;
-  background: var(--brand);
-  color: var(--on-brand);
-  display: grid;
-  place-items: center;
   margin-bottom: 16px;
 }
 .ls-chat-empty h2 {

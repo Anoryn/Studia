@@ -1,5 +1,7 @@
 # Studia
 
+<img src="./brand/studia-logo.svg" alt="Studia Logo" width="320" />
+
 本地 AI 学习桌面应用（Windows，Tauri 2 桌面端 + 本地 Rust 后端）。数据全部留在本机：知识库问答、学习计划 / 打卡 / 错题 / 复习、AI 答疑与学习诊断。
 
 **技术栈**：Tauri 2 · React 19 + TypeScript + Mantine 9 + zustand + Vite 8 · Rust（Axum 0.8、rusqlite、sqlite-vec、jieba-rs） · llama.cpp（OpenAI 兼容接口，不使用 Ollama）。
@@ -123,12 +125,12 @@
 Studia/
 ├─ src/            前端（React + TS）
 ├─ src-tauri/      Tauri 2 桌面壳 + 图标 + sidecar
+├─ brand/          Logo 矢量源文件（图形标 / 横版锁标）
 ├─ server/src/     Rust 后端
-├─ scripts/        launch.ps1 / build.ps1 / package.ps1 / dev-all.mjs / smoke.mjs / smoke-test.ps1
-├─ bin/            release 产物：server.exe、Studia.exe
-├─ installer/      NSIS 安装包：Studia_<版本>_x64-setup.exe
-├─ data/           运行时数据库与 backups/
-├─ dist/           前端构建产物
+├─ scripts/        launch.ps1 / build.ps1 / package.ps1 / dev-all.mjs / release-notes.mjs / smoke.mjs / smoke-test.ps1
+├─ release-notes/  各版本更新说明（随 GitHub Release 同步）
+├─ public/         浏览器页签图标
+├─ data/           运行时数据库与 backups/（本地生成，不提交）
 └─ Studia.bat  统一入口：启动 / 停止 / 状态 / 构建 / 打包
 ```
 
@@ -171,7 +173,7 @@ Studia/
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码；当前生成的密钥无密码，留空即可。
 - **发布流程**：
   1. 升级版本号：`package.json`、`Cargo.toml`、`src-tauri/tauri.conf.json`（并同步 lockfile）；
-  2. 提交后打标签并推送：`git tag v1.0.2 && git push origin v1.0.2`；
+  2. 提交后打标签并推送：`git tag v1.0.3 && git push origin v1.0.3`；
   3. `.github/workflows/release.yml` 在 GitHub Actions 上构建 `server.exe` sidecar、NSIS 安装包，签名并自动创建 Release，上传安装包、`.sig` 与 `latest.json`。
 - **首次升级注意**：0.1.0 之前的安装包不包含更新模块，需要手动安装一次 1.0.0；从 1.0.0 起后续版本可在应用内自动升级（侧栏「检查更新」或「设置 → 关于 → 检查更新」）。
 - **本地打包**：`scripts/package.ps1` 会自动读取上述默认私钥；也可手动设置环境变量 `TAURI_SIGNING_PRIVATE_KEY`。

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Studia">
+  <title>Studia</title>
+  <defs>
+    <linearGradient id="studia-bg" x1="96" y1="48" x2="928" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6D66F4"/>
+      <stop offset="0.5" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#3730A3"/>
+    </linearGradient>
+    <radialGradient id="studia-sheen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(512 -40) scale(600 440)">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="0.65" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="studia-clip"><rect width="1024" height="1024" rx="232"/></clipPath>
+  </defs>
+  <g clip-path="url(#studia-clip)">
+    <rect width="1024" height="1024" fill="url(#studia-bg)"/>
+    <rect width="1024" height="1024" fill="url(#studia-sheen)"/>
+    <!-- 图形标：摊开的书页托起四角星芒（书 = 学习 / 知识库，星芒 = AI 灵感） -->
+    <g transform="translate(512 516) scale(1.06) translate(-512 -516)" fill="#FFFFFF">
+      <path d="M512 520C462 446 380 424 276 424Q264 424 264 436V676Q264 688 276 688C388 688 460 724 498 784Q512 806 526 784C564 724 636 688 748 688Q760 688 760 676V436Q760 424 748 424C644 424 562 446 512 520Z"/>
+      <path d="M512 236C517 300 550 338 632 352C550 366 517 404 512 466C507 404 474 366 392 352C474 338 507 300 512 236Z"/>
+    </g>
+  </g>
+</svg>
