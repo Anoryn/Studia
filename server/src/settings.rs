@@ -194,7 +194,8 @@ async fn restore_backup(
             candidate
         }
         (_, Some(path)) if !path.is_empty() => {
-            let candidate = std::path::PathBuf::from(path);
+            // 外带恢复：允许任意位置的 .db 快照，但拒绝把数据库本体当恢复源（自我覆盖）。
+            let candidate = state.path_guard.check_restore_source(path)?;
             if !candidate.is_file() {
                 return Err(AppError::bad_request("所选文件不存在"));
             }
@@ -235,11 +236,8 @@ async fn export_backup(
     Json(request): Json<ExportBackupRequest>,
 ) -> Result<Json<Value>, AppError> {
     let name = request.name.trim().to_string();
-    let target_raw = request.target_path.trim().to_string();
-    if target_raw.is_empty() {
-        return Err(AppError::bad_request("请选择导出位置"));
-    }
-    let target = std::path::PathBuf::from(target_raw);
+    // 保留自选导出位置，但拒绝系统目录 / 启动项 / 数据库本体 / 备份目录等危险目标。
+    let target = state.path_guard.check_export_target(&request.target_path)?;
     let db = state.db.clone();
     let saved = tokio::task::spawn_blocking(move || db.export_backup(&name, &target))
         .await

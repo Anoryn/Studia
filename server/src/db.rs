@@ -797,7 +797,8 @@ fn vacuum_into(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
 }
 
 fn backup_to(db_path: &Path, conn: &Connection, prefix: &str) -> anyhow::Result<PathBuf> {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    // 带毫秒：同一秒内多次恢复 / 迁移（如连续重试）不会互相覆盖回滚点。
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
     let dest = backup_dir_for(db_path).join(format!("{prefix}-{stamp}.db"));
     vacuum_into(conn, &dest)?;
     Ok(dest)
