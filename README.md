@@ -171,9 +171,9 @@ Studia/
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码；当前生成的密钥无密码，留空即可。
 - **发布流程**：
   1. 升级版本号：`package.json`、`Cargo.toml`、`src-tauri/tauri.conf.json`（并同步 lockfile）；
-  2. 提交后打标签并推送：`git tag v0.1.2 && git push origin v0.1.2`；
+  2. 提交后打标签并推送：`git tag v1.0.1 && git push origin v1.0.1`；
   3. `.github/workflows/release.yml` 在 GitHub Actions 上构建 `server.exe` sidecar、NSIS 安装包，签名并自动创建 Release，上传安装包、`.sig` 与 `latest.json`。
-- **首次升级注意**：0.1.0 之前的安装包不包含更新模块，需要手动安装一次 0.1.1；从 0.1.1 起后续版本可在应用内自动升级。
+- **首次升级注意**：0.1.0 之前的安装包不包含更新模块，需要手动安装一次 1.0.0；从 1.0.0 起后续版本可在应用内自动升级（侧栏「检查更新」或「设置 → 关于 → 检查更新」）。
 - **本地打包**：`scripts/package.ps1` 会自动读取上述默认私钥；也可手动设置环境变量 `TAURI_SIGNING_PRIVATE_KEY`。
 
 ---
