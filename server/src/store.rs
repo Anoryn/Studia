@@ -177,7 +177,7 @@ impl ChunkStore {
 
         self.db.with_conn(|conn| {
             let tx = conn.transaction()?;
-            insert_records_in_tx(&tx, records, &vectors, &now)?;
+            insert_records_in_tx(&tx, records, &vectors, &now, None)?;
             tx.commit()?;
             Ok(())
         })?;
@@ -186,14 +186,15 @@ impl ChunkStore {
         Ok(records.len())
     }
 
-    /// 单事务原子覆盖：删除指定 `(source, collection_id)` 的旧片段并写入新片段。
-    /// 任一步失败则整体回滚，避免「删旧成功、写新失败」造成旧数据永久丢失。
-    /// 返回删除的旧片段数（供上层判定是否为覆盖写入）。
+    /// 单事务原子覆盖：删旧、写新与写入文档嵌入指纹（`embed_model`）在同一 SQLite 事务内完成。
+    /// `embed_model` 为 `None` 时不触碰指纹；空切片覆盖仅删除旧文档，无文档可标，不会写入指纹。
+    /// 任一步失败整体回滚；返回删除的旧片段数（供上层判定是否为覆盖写入）。
     pub async fn replace_in_collection(
         &self,
         source: &str,
         collection_id: &str,
         records: &[ChunkRecord],
+        embed_model: Option<&str>,
     ) -> Result<usize> {
         if !self.table_exists().await? {
             return Ok(0);
@@ -221,7 +222,7 @@ impl ChunkStore {
                 "d.source = ?1 AND d.collection_id = ?2",
                 &[&source, &collection_id],
             )?;
-            insert_records_in_tx(&tx, records, &vectors, &now)?;
+            insert_records_in_tx(&tx, records, &vectors, &now, embed_model)?;
             tx.commit()?;
             Ok(deleted)
         })?;
@@ -258,7 +259,10 @@ impl ChunkStore {
         Ok(updated)
     }
 
-    /// 记录某份文档写入向量时使用的嵌入模型指纹（单文档摄入成功后调用）。
+    /// 记录某份文档写入向量时使用的嵌入模型指纹。
+    /// 摄入路径已在覆盖事务内随向量写入一并提交指纹，不再在事务外单独调用；
+    /// 本方法保留给测试、迁移与直接维护使用。
+    #[allow(dead_code)]
     pub async fn set_document_embed_model(
         &self,
         source: &str,
@@ -272,6 +276,23 @@ impl ChunkStore {
             )
         })?;
         Ok(updated)
+    }
+
+    /// 读取某份文档记录的嵌入模型指纹（测试 / 维护排查用）。
+    #[allow(dead_code)]
+    pub fn document_embed_model(
+        &self,
+        source: &str,
+        collection_id: &str,
+    ) -> Result<Option<String>> {
+        self.db.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT embed_model FROM documents WHERE source = ?1 AND collection_id = ?2",
+                [source, collection_id],
+                |row| row.get(0),
+            )
+            .optional()
+        })
     }
 
     /// 统计文档级嵌入指纹：总数 / 与当前指纹不一致数 / 未记录数。
@@ -780,18 +801,25 @@ impl ChunkStore {
 }
 
 /// 在给定事务内写入切片：按 `(source, collection_id)` 找或建文档，再写 chunks 正文与 vec0 向量。
+/// `embed_model` 为 `Some` 时，同一事务内把文档嵌入指纹写入 `documents.embed_model`；
+/// `None` 表示不触碰既有文档的指纹（如纯追加路径）。
 fn insert_records_in_tx(
     tx: &rusqlite::Transaction<'_>,
     records: &[ChunkRecord],
     vectors: &[&[u8]],
     now: &str,
+    embed_model: Option<&str>,
 ) -> rusqlite::Result<()> {
     let mut find_doc = tx.prepare(
         "SELECT id FROM documents WHERE source = ?1 AND collection_id = ?2",
     )?;
     let mut insert_doc = tx.prepare(
-        "INSERT INTO documents (id, source, collection_id, embedding_dim, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO documents (id, source, collection_id, embedding_dim, indexed_at, embed_model) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut update_doc = embed_model
+        .map(|_| tx.prepare("UPDATE documents SET embed_model = ?1 WHERE id = ?2"))
+        .transpose()?;
     let mut insert_chunk = tx.prepare(
         "INSERT INTO chunks (id, document_id, text, chunk_path) VALUES (?1, ?2, ?3, ?4)",
     )?;
@@ -812,11 +840,15 @@ fn insert_records_in_tx(
                     record.source,
                     record.collection_id,
                     EMBEDDING_DIM as i64,
-                    now
+                    now,
+                    embed_model
                 ])?;
                 id
             }
         };
+        if let Some(update_stmt) = update_doc.as_mut() {
+            update_stmt.execute(params![embed_model, document_id])?;
+        }
 
         insert_chunk.execute(params![
             record.id,
@@ -939,6 +971,22 @@ fn decode_vector(bytes: &[u8]) -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::test_util::TestDir;
+    use rusqlite::OptionalExtension;
+
+    fn embed_model_of(store: &ChunkStore, source: &str) -> Option<String> {
+        store
+            .db
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT embed_model FROM documents WHERE source = ?1 AND collection_id = ?2",
+                    [source, DEFAULT_COLLECTION_ID],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .expect("read embed_model")
+            .flatten()
+    }
 
     fn chunk(path: &str, text: &str) -> RetrievedChunk {
         RetrievedChunk {
@@ -1031,12 +1079,16 @@ mod tests {
     async fn replace_in_collection_rolls_back_on_write_failure() {
         let (dir, store) = temp_store("replace_atomic_rollback").await;
         store.append(&[record("old-1", "sample.md")]).await.expect("initial append");
+        store
+            .set_document_embed_model("sample.md", DEFAULT_COLLECTION_ID, "model-a")
+            .await
+            .expect("set old fingerprint");
 
         // 两条新切片共用同一 id：事务内第二条 INSERT 违反主键 → 整体回滚。
         let dup = [record("new-1", "sample.md"), record("new-1", "sample.md")];
         assert!(
             store
-                .replace_in_collection("sample.md", DEFAULT_COLLECTION_ID, &dup)
+                .replace_in_collection("sample.md", DEFAULT_COLLECTION_ID, &dup, None)
                 .await
                 .is_err(),
             "重复主键应导致覆盖失败"
@@ -1045,6 +1097,51 @@ mod tests {
         let rows = store.load_all(None).await.expect("load_all failed");
         assert_eq!(rows.len(), 1, "写新失败后旧切片必须保留（事务回滚）");
         assert_eq!(rows[0].id, "old-1");
+        assert_eq!(
+            embed_model_of(&store, "sample.md").as_deref(),
+            Some("model-a"),
+            "回滚后旧文档指纹也必须保留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replace_in_collection_records_embed_model_in_same_transaction() {
+        let (dir, store) = temp_store("replace_embed_model_tx").await;
+        store.append(&[record("old-1", "sample.md")]).await.expect("append");
+        store
+            .set_document_embed_model("sample.md", DEFAULT_COLLECTION_ID, "model-a")
+            .await
+            .expect("set old fingerprint");
+
+        let deleted = store
+            .replace_in_collection(
+                "sample.md",
+                DEFAULT_COLLECTION_ID,
+                &[record("new-1", "sample.md"), record("new-2", "sample.md")],
+                Some("fingerprint-x"),
+            )
+            .await
+            .expect("replace");
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            embed_model_of(&store, "sample.md").as_deref(),
+            Some("fingerprint-x")
+        );
+
+        // 空切片覆盖：旧文档被删除，没有文档可标，旧指纹不应残留。
+        let deleted = store
+            .replace_in_collection(
+                "sample.md",
+                DEFAULT_COLLECTION_ID,
+                &[],
+                Some("fingerprint-y"),
+            )
+            .await
+            .expect("empty replace");
+        assert_eq!(deleted, 2);
+        assert_eq!(embed_model_of(&store, "sample.md"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

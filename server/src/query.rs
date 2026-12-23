@@ -8,7 +8,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     Json,
 };
-use futures::{channel::mpsc, SinkExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -310,14 +310,32 @@ pub async fn query_stream(
 
     let collection = retrieve::normalize_collection_id(request.collection_id.as_deref());
 
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     // tx 随任务结束而 drop，rx 随之结束；无需额外登记任务句柄。
     let history_text = format_history(request.history.as_deref());
     tokio::spawn(async move {
         run_query_stream(state, query, top_k, collection, image, history_text, tx).await;
     });
 
-    Ok(Sse::new(rx).keep_alive(KeepAlive::new()))
+    // tokio mpsc Receiver 不直接实现 futures Stream；用 unfold 桥接给 Sse。
+    let sse_stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| (event, rx))
+    });
+    Ok(Sse::new(sse_stream).keep_alive(KeepAlive::new()))
+}
+
+/// SSE 事件发送端（tokio mpsc；接收端断开可通过 `tx.closed()` 直接感知）。
+type EventSender = tokio::sync::mpsc::Sender<Result<Event, Infallible>>;
+
+/// 与上游 future 竞争 SSE 接收端关闭：接收端被丢弃（点击停止 / 关闭页面）后
+/// `tx.closed()` 立即就绪，返回 `None`；被竞争的 future 随 select 退出被 drop，
+/// 其持有的上游请求 / 生成流随之取消，避免模型继续空转占资源。
+/// 业务 future 只被借用，后续仍可继续使用 `tx` 发送事件。
+async fn select_closed<T>(tx: &EventSender, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        result = fut => Some(result),
+        _ = tx.closed() => None,
+    }
 }
 
 /// SSE 工作体；所有失败都转成 `event: error`，故不返回 `Result`。
@@ -328,27 +346,33 @@ async fn run_query_stream(
     collection_id: Option<String>,
     image: Option<String>,
     history_text: String,
-    mut tx: mpsc::Sender<Result<Event, Infallible>>,
+    mut tx: EventSender,
 ) {
     let total_started = Instant::now();
 
     let retrieve_started = Instant::now();
-    let retrieve::RetrievalOutcome { hits: candidates, trace } =
-        match retrieve::run_retrieval_detailed(
+    let retrieve::RetrievalOutcome { hits: candidates, trace } = match select_closed(
+        &tx,
+        retrieve::run_retrieval_detailed(
             &state,
             &query,
             RERANK_CANDIDATES,
             collection_id.as_deref(),
             None,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                emit_error(&mut tx, &app_error_message(error)).await;
-                return;
-            }
-        };
+        ),
+    )
+    .await
+    {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(error)) => {
+            emit_error(&mut tx, &app_error_message(error)).await;
+            return;
+        }
+        None => {
+            tracing::info!("query stream client disconnected during retrieval");
+            return;
+        }
+    };
     let retrieve_ms = elapsed_ms(retrieve_started);
 
     let documents: Vec<String> = candidates
@@ -360,10 +384,14 @@ async fn run_query_stream(
     let ranked: Vec<(usize, f32)> = if documents.is_empty() {
         Vec::new()
     } else {
-        match state.reranker.rerank(&query, &documents).await {
-            Ok(ranked) => ranked,
-            Err(error) => {
+        match select_closed(&tx, state.reranker.rerank(&query, &documents)).await {
+            Some(Ok(ranked)) => ranked,
+            Some(Err(error)) => {
                 emit_error(&mut tx, &format!("{error:#}")).await;
+                return;
+            }
+            None => {
+                tracing::info!("query stream client disconnected during rerank");
                 return;
             }
         }
@@ -434,18 +462,19 @@ async fn run_query_stream(
     let user_prompt = build_prompt(&context, &query, has_image, &history_text);
 
     let generate_started = Instant::now();
-    if tx.is_closed() {
-        tracing::info!("query stream client disconnected before generation");
-        return;
-    }
-    let mut tokens = match state
-        .generator
-        .stream_chat_with_images(system_prompt, &user_prompt, &images)
-        .await
+    let mut tokens = match select_closed(
+        &tx,
+        state.generator.stream_chat_with_images(system_prompt, &user_prompt, &images),
+    )
+    .await
     {
-        Ok(tokens) => tokens,
-        Err(error) => {
+        Some(Ok(tokens)) => tokens,
+        Some(Err(error)) => {
             emit_error(&mut tx, &error.to_string()).await;
+            return;
+        }
+        None => {
+            tracing::info!("query stream client disconnected before generation");
             return;
         }
     };
@@ -454,21 +483,16 @@ async fn run_query_stream(
     let mut stats = GenerationStats::default();
     let mut answer = String::new();
     let mut first_token_ms = 0.0_f64;
-    // 只用来感知前端断开：SSE 接收端被丢弃后 `is_closed()` 立即为真，
-    // 此时直接 return 并 drop `tokens`，上游流随之结束，模型不再继续空转占着 GPU。
-    // （每 200ms 轮询一次，即使模型思考很久不出 token 也能及时停止。）
-    let close_watch = tx.clone();
 
     loop {
-        if close_watch.is_closed() {
-            tracing::info!(
-                answer_chars = answer.chars().count(),
-                "query stream client disconnected, abort generation"
-            );
-            return;
-        }
         let next = tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            _ = tx.closed() => {
+                tracing::info!(
+                    answer_chars = answer.chars().count(),
+                    "query stream client disconnected, abort generation"
+                );
+                return;
+            }
             next = tokio::time::timeout_at(deadline, tokens.next()) => next,
         };
         match next {
@@ -539,15 +563,15 @@ async fn run_query_stream(
     .await;
 }
 
-async fn emit(tx: &mut mpsc::Sender<Result<Event, Infallible>>, event: Event) {
+async fn emit(tx: &mut EventSender, event: Event) {
     let _ = tx.send(Ok(event)).await;
 }
 
-async fn emit_named(tx: &mut mpsc::Sender<Result<Event, Infallible>>, name: &'static str, data: String) {
+async fn emit_named(tx: &mut EventSender, name: &'static str, data: String) {
     emit(tx, Event::default().event(name).data(data)).await;
 }
 
-async fn emit_error(tx: &mut mpsc::Sender<Result<Event, Infallible>>, message: &str) {
+async fn emit_error(tx: &mut EventSender, message: &str) {
     tracing::warn!(message, "query stream failed");
     emit_named(tx, "error", json!({ "message": message }).to_string()).await;
 }
@@ -769,5 +793,170 @@ mod tests {
             app_error_message(AppError::internal(anyhow::anyhow!("boom"))),
             crate::error::INTERNAL_ERROR_MESSAGE
         );
+    }
+
+    #[tokio::test]
+    async fn select_closed_aborts_when_receiver_dropped() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+        drop(rx);
+        let start = Instant::now();
+        // 业务 future 本应挂起 5s；接收端已被丢弃，select 应经 `tx.closed()` 立即退出。
+        let result = select_closed(&tx, tokio::time::sleep(Duration::from_secs(5))).await;
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn select_closed_passes_through_when_future_finishes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+        let result = select_closed(&tx, async { 42_u32 }).await;
+        assert_eq!(result, Some(42));
+    }
+
+    /// 桩服务：embeddings / rerank 快速返回，chat/completions 挂起 5s，
+    /// 用于验证前端断开后 `run_query_stream` 能在远短于挂起时长内结束并取消上游请求。
+    async fn spawn_hanging_chat_stub() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub listener");
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    let mut head = Vec::new();
+                    let request_line = loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 { return }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head_text = String::from_utf8_lossy(&head[..pos]);
+                            break head_text.lines().next().unwrap_or_default().to_string();
+                        }
+                    };
+
+                    if request_line.contains("/embeddings") {
+                        let vector = vec![0.0_f32; crate::embedder::EMBEDDING_DIM];
+                        let body = serde_json::json!({ "data": [{ "index": 0, "embedding": vector }] })
+                            .to_string();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if request_line.contains("/rerank") {
+                        let body = serde_json::json!({ "results": [{ "index": 0, "relevance_score": 0.9 }] })
+                            .to_string();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if request_line.contains("/chat/completions") {
+                        // 模拟模型长时间不出首响应；接收端断开时由调用方 drop 上游 future 取消。
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn run_query_stream_aborts_when_client_drops_during_generation() {
+        use crate::reranker::Reranker;
+        use crate::store::{ChunkRecord, ChunkStore};
+        use crate::tokenizer::Tokenizer;
+
+        let (base_url, stub) = spawn_hanging_chat_stub().await;
+        let config = crate::config::ModelConfig {
+            chat: crate::config::ServiceConfig {
+                base_url: base_url.clone(),
+                model: "stub-chat".to_string(),
+                api_key: "local".to_string(),
+            },
+            embed: crate::config::ServiceConfig {
+                base_url: base_url.clone(),
+                model: "stub-embed".to_string(),
+                api_key: "local".to_string(),
+            },
+            rerank: crate::config::ServiceConfig {
+                base_url,
+                model: "stub-rerank".to_string(),
+                api_key: "local".to_string(),
+            },
+        };
+
+        let db = crate::db::Db::open_in_memory().expect("in-memory db");
+        let store = ChunkStore::new(db.clone());
+        store
+            .append(&[ChunkRecord {
+                id: "chunk-stub-1".to_string(),
+                text: "桩知识库正文，用于命中检索。".to_string(),
+                vector: vec![0.0; crate::embedder::EMBEDDING_DIM],
+                source: "stub.md".to_string(),
+                chunk_path: "第一章 > 1.1".to_string(),
+                collection_id: crate::store::DEFAULT_COLLECTION_ID.to_string(),
+            }])
+            .await
+            .expect("append stub chunk");
+
+        let state = crate::state::AppState::new(
+            store,
+            crate::embedder::Embedder::with_api_key(
+                &config.embed.base_url,
+                &config.embed.model,
+                &config.embed.api_key,
+            )
+            .expect("embedder"),
+            Tokenizer::new(),
+            Reranker::with_api_key(
+                &config.rerank.base_url,
+                &config.rerank.model,
+                &config.rerank.api_key,
+            )
+            .expect("reranker"),
+            crate::generator::Generator::with_api_key(
+                &config.chat.base_url,
+                &config.chat.model,
+                120,
+                &config.chat.api_key,
+            )
+            .expect("generator"),
+            crate::services::ServiceProbe::new(&config).expect("service probe"),
+            db,
+            crate::config::SharedConfigs::new(config),
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+        let handle = tokio::spawn(async move {
+            run_query_stream(
+                state,
+                "桩问题".to_string(),
+                3,
+                None,
+                None,
+                String::new(),
+                tx,
+            )
+            .await;
+        });
+
+        // 先让任务进入检索 / 重排 / 建流阶段，再模拟前端关闭页面（丢弃接收端）。
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(rx);
+
+        let start = Instant::now();
+        handle.await.expect("run_query_stream task should join");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "disconnected task should abort within ~500ms, took {:?}",
+            start.elapsed()
+        );
+        stub.abort();
     }
 }

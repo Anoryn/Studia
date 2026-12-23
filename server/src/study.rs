@@ -5,7 +5,7 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -674,43 +674,53 @@ async fn save_checkin(
         .map(str::to_string);
     let remark = request.remark.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
 
-    // 1) 前置校验：计划存在、进行中、日期在计划范围内。
-    let plan = db.with(|conn| get_owned_plan_status(conn, user_id, &request.plan_id))?;
-    let Some((plan_name, start_date, end_date, plan_status)) = plan else {
-        return Err(AppError::not_found("计划不存在"));
-    };
-    if plan_status != "in_progress" {
-        return Err(AppError::bad_request("仅允许进行中计划打卡"));
-    }
-    if date < start_date || date > end_date {
-        return Err(AppError::bad_request("打卡日期必须在计划起止日期范围内"));
-    }
-
-    // 2) 查询当天已有记录（用于覆盖更新与薄弱点差额调整）。
-    let existing: Option<(String, Option<String>, i64)> = db.with(|conn| {
-        conn.query_row(
-            "SELECT id, weak_points, is_supplement FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2 AND date = ?3 AND deleted_at IS NULL",
-            params![user_id, request.plan_id, date],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-    })?;
-    if supplement {
-        if let Some((_, _, is_supplement)) = &existing {
-            if *is_supplement == 0 {
-                return Err(AppError::bad_request("该日期已有正常打卡记录"));
-            }
-        }
-    }
-
-    let old_weak_points = existing.as_ref().and_then(|(_, weak, _)| weak.clone());
     let now = db::now_iso();
     let new_id = db::new_id();
 
-    // 3) 事务内：写入打卡 + 先减旧薄弱点、再加新薄弱点。
+    // 计划校验、当天已有记录读取、打卡写入与薄弱点差额调整全部放在同一个写事务内提交。
+    // 使用 Immediate 事务在读取前即取得写锁，并发请求在写连接上串行化：
+    // 后到者能读到先到者已提交的 weak_points，不会基于过期旧值重复减记 / 漏记。
+    // `db.with` 的闭包只能返回 rusqlite::Result，业务校验错误经下面的插槽带出；
+    // 闭包返回错误时事务被 drop 自动回滚。
+    let mut checkin_error: Option<AppError> = None;
     let value = db.with(|conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // 1) 校验：计划存在、进行中、日期在计划范围内。
+        let plan = get_owned_plan_status(&tx, user_id, &request.plan_id)?;
+        let Some((plan_name, start_date, end_date, plan_status)) = plan else {
+            checkin_error = Some(AppError::not_found("计划不存在"));
+            return Err(rusqlite::Error::InvalidParameterName("checkin plan".into()));
+        };
+        if plan_status != "in_progress" {
+            checkin_error = Some(AppError::bad_request("仅允许进行中计划打卡"));
+            return Err(rusqlite::Error::InvalidParameterName("checkin status".into()));
+        }
+        if date < start_date || date > end_date {
+            checkin_error = Some(AppError::bad_request("打卡日期必须在计划起止日期范围内"));
+            return Err(rusqlite::Error::InvalidParameterName("checkin date".into()));
+        }
+
+        // 2) 查询当天已有记录（用于覆盖更新与薄弱点差额调整）。
+        let existing: Option<(String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT id, weak_points, is_supplement FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2 AND date = ?3 AND deleted_at IS NULL",
+                params![user_id, request.plan_id, date],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if supplement {
+            if let Some((_, _, is_supplement)) = &existing {
+                if *is_supplement == 0 {
+                    checkin_error = Some(AppError::bad_request("该日期已有正常打卡记录"));
+                    return Err(rusqlite::Error::InvalidParameterName("checkin supplement".into()));
+                }
+            }
+        }
+
+        let old_weak_points = existing.as_ref().and_then(|(_, weak, _)| weak.clone());
+
+        // 3) 写入打卡：存在则覆盖更新，否则插入。
         let record_id = match &existing {
             Some((id, _, _)) => {
                 tx.execute(
@@ -729,6 +739,7 @@ async fn save_checkin(
             }
         };
 
+        // 4) 先减旧薄弱点、再加新薄弱点，与打卡记录同一事务提交。
         adjust_weak_points(&tx, user_id, old_weak_points.as_deref(), -1)?;
         adjust_weak_points(&tx, user_id, weak_points.as_deref(), 1)?;
         tx.commit()?;
@@ -745,8 +756,13 @@ async fn save_checkin(
             "isSupplement": supplement,
             "createdAt": now,
         }))
-    })?;
+    });
 
+    let value = match value {
+        Ok(value) => value,
+        // `db.with` 已把 rusqlite 错误转成 AppError；业务校验错误优先还原原状态码。
+        Err(db_error) => return Err(checkin_error.unwrap_or(db_error)),
+    };
     Ok(Json(value))
 }
 
@@ -1838,5 +1854,205 @@ mod tests {
             .await
             .expect("overdue");
         assert_eq!(overdue_list["items"][0]["lastCheckinDate"], yesterday);
+    }
+
+    /// 读取某计划当天打卡记录的薄弱点原文与记录条数。
+    fn record_weak_points(
+        state: &AppState,
+        user_id: &str,
+        plan_id: &str,
+    ) -> (Option<String>, i64) {
+        state
+            .db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT weak_points, COUNT(*) FROM checkin_records
+                     WHERE user_id = ?1 AND plan_id = ?2 AND deleted_at IS NULL",
+                    params![user_id, plan_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .expect("query checkin record")
+    }
+
+    /// 读取用户薄弱点表的 `名称 -> 频率` 映射。
+    fn weak_point_frequencies(state: &AppState, user_id: &str) -> Vec<(String, i64)> {
+        state
+            .db
+            .with(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name, frequency FROM weak_points WHERE user_id = ?1 AND deleted_at IS NULL")?;
+                let rows = stmt
+                    .query_map(params![user_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .expect("query weak point frequencies")
+    }
+
+    fn checkin_request(plan_id: &str, weak_points: Option<&str>) -> SubmitCheckinRequest {
+        SubmitCheckinRequest {
+            plan_id: plan_id.to_string(),
+            status: "completed".to_string(),
+            study_duration: Some(60),
+            weak_points: weak_points.map(str::to_string),
+            remark: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn checkin_overwrite_chain_adjusts_weak_points_without_residue() {
+        let state = test_state();
+        let auth = test_auth_user();
+        let today = db::today_str();
+
+        let Json(plan) = create_plan(
+            auth.clone(),
+            State(state.clone()),
+            Json(plan_req("覆盖打卡", &today, &today)),
+        )
+        .await
+        .expect("create plan");
+        let plan_id = plan["id"].as_str().unwrap().to_string();
+
+        // 连续三次覆盖：A = 泰勒展开, 极限计算 → B = 泰勒展开, 积分技巧 → C = 积分技巧, 级数收敛。
+        save_checkin(
+            &state.db,
+            &auth.id,
+            checkin_request(&plan_id, Some("泰勒展开, 极限计算")),
+            None,
+            false,
+        )
+        .await
+        .expect("checkin A");
+        save_checkin(
+            &state.db,
+            &auth.id,
+            checkin_request(&plan_id, Some("泰勒展开, 积分技巧")),
+            None,
+            false,
+        )
+        .await
+        .expect("checkin B");
+        save_checkin(
+            &state.db,
+            &auth.id,
+            checkin_request(&plan_id, Some("积分技巧, 级数收敛")),
+            None,
+            false,
+        )
+        .await
+        .expect("checkin C");
+
+        // 打卡记录只保留最后一次的薄弱点，且当天仅一条记录。
+        let (record_raw, record_count) = record_weak_points(&state, &auth.id, &plan_id);
+        assert_eq!(record_count, 1, "同一天覆盖更新不应产生重复记录");
+        let record_points: std::collections::HashSet<String> =
+            db::parse_weak_points(record_raw.as_deref().unwrap_or_default())
+                .into_iter()
+                .collect();
+        assert_eq!(
+            record_points,
+            std::collections::HashSet::from(["积分技巧".to_string(), "级数收敛".to_string()]),
+            "打卡记录应为最后一次提交的薄弱点"
+        );
+
+        // 薄弱点表频率与最终记录完全一致：C 中各项频率 1；中间值 B / 旧值 A 不得残留计数。
+        let freq: std::collections::HashMap<String, i64> =
+            weak_point_frequencies(&state, &auth.id).into_iter().collect();
+        for name in ["积分技巧", "级数收敛"] {
+            assert_eq!(freq.get(name), Some(&1), "最终记录项 `{name}` 频率应为 1");
+        }
+        for name in ["泰勒展开", "极限计算"] {
+            assert_eq!(freq.get(name), Some(&0), "被替换的旧项 `{name}` 不应残留计数");
+        }
+        // 任何不在最终记录集合里的薄弱点都不应有正频率。
+        for (name, frequency) in &freq {
+            if !record_points.contains(name) {
+                assert_eq!(*frequency, 0, "残留薄弱点 `{name}` 频率应为 0");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_checkins_serialize_and_keep_weak_points_consistent() {
+        let state = test_state();
+        let auth = test_auth_user();
+        let today = db::today_str();
+
+        let Json(plan) = create_plan(
+            auth.clone(),
+            State(state.clone()),
+            Json(plan_req("并发打卡", &today, &today)),
+        )
+        .await
+        .expect("create plan");
+        let plan_id = plan["id"].as_str().unwrap().to_string();
+
+        // 基线打卡 A，随后两个请求并发覆盖为 B / C。
+        save_checkin(
+            &state.db,
+            &auth.id,
+            checkin_request(&plan_id, Some("极限计算")),
+            None,
+            false,
+        )
+        .await
+        .expect("baseline checkin");
+
+        let state_b = state.clone();
+        let plan_id_b = plan_id.clone();
+        let auth_b = auth.id.clone();
+        let task_b = tokio::spawn(async move {
+            save_checkin(
+                &state_b.db,
+                &auth_b,
+                checkin_request(&plan_id_b, Some("泰勒展开, 积分技巧")),
+                None,
+                false,
+            )
+            .await
+        });
+        let state_c = state.clone();
+        let plan_id_c = plan_id.clone();
+        let auth_c = auth.id.clone();
+        let task_c = tokio::spawn(async move {
+            save_checkin(
+                &state_c.db,
+                &auth_c,
+                checkin_request(&plan_id_c, Some("积分技巧, 级数收敛")),
+                None,
+                false,
+            )
+            .await
+        });
+
+        let (res_b, res_c) = (task_b.await.expect("join B"), task_c.await.expect("join C"));
+        res_b.expect("checkin B succeeds");
+        res_c.expect("checkin C succeeds");
+
+        // 无论哪个请求后提交，打卡记录与薄弱点表必须一致：记录集合内频率 1，其余被触碰过的项频率 0。
+        let (record_raw, record_count) = record_weak_points(&state, &auth.id, &plan_id);
+        assert_eq!(record_count, 1, "并发覆盖不应产生重复打卡记录");
+        let record_points: std::collections::HashSet<String> =
+            db::parse_weak_points(record_raw.as_deref().unwrap_or_default())
+                .into_iter()
+                .collect();
+        let freq: std::collections::HashMap<String, i64> =
+            weak_point_frequencies(&state, &auth.id).into_iter().collect();
+
+        for name in &record_points {
+            assert_eq!(freq.get(name), Some(&1), "记录项 `{name}` 频率应为 1");
+        }
+        for name in ["泰勒展开", "级数收敛", "极限计算"] {
+            if !record_points.contains(name) {
+                assert_eq!(freq.get(name), Some(&0), "被替换项 `{name}` 不应残留计数");
+            }
+        }
+        for (name, frequency) in &freq {
+            if !record_points.contains(name) {
+                assert_eq!(*frequency, 0, "残留薄弱点 `{name}` 频率应为 0");
+            }
+        }
     }
 }

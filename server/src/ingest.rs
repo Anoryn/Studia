@@ -470,6 +470,21 @@ async fn ingest_file(
 
     let source = source.to_string();
 
+    // 固定本次文档的嵌入配置快照：整份文档所有批次共用同一个文档专用 embedder，
+    // 避免共享 Embedder 在摄入期间被热更新，导致前后批次向量来自不同模型、指纹错配。
+    let embed_cfg = state.configs.snapshot().embed.clone();
+    let embed_fingerprint = crate::settings::embed_fingerprint(&embed_cfg);
+    let embedder = crate::embedder::Embedder::with_api_key(
+        &embed_cfg.base_url,
+        &embed_cfg.model,
+        &embed_cfg.api_key,
+    )
+    .map_err(|error| {
+        IngestError::EnvError(AppError::internal(anyhow::anyhow!(
+            "failed to build pinned embedder for {source}: {error:#}"
+        )))
+    })?;
+
     let source_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -660,7 +675,7 @@ async fn ingest_file(
             .iter()
             .map(|chunk| chunk.text.clone())
             .collect();
-        let vectors = state.embedder.embed_batch(&texts).await.map_err(|error| {
+        let vectors = embedder.embed_batch(&texts).await.map_err(|error| {
             IngestError::EnvError(AppError::upstream(format!(
                 "embedding failed on chunks #{batch_start}..#{batch_end} of {source}: {error:#}"
             )))
@@ -710,7 +725,15 @@ async fn ingest_file(
 
     // 覆盖语义：先删旧、再写新（顺序不可颠倒，见模块头前置结论 4）。
     // 删除条件限定在同一集合内：同一文件可以同时存在于不同集合，互不覆盖。
-    let outcome = replace_source(&state.store, &source, collection_id, &records).await?;
+    // 向量写入、旧片段删除与文档指纹记录在同一事务内提交。
+    let outcome = replace_source(
+        &state.store,
+        &source,
+        collection_id,
+        &records,
+        Some(&embed_fingerprint),
+    )
+    .await?;
 
     // 记录文档级元数据（sha256 / 字节数 / MIME）：仅用于去重与维护，失败只告警、不影响摄入结果。
     let size_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
@@ -725,15 +748,6 @@ async fn ingest_file(
             }
         }
         Err(error) => tracing::warn!(source = %source, %error, "failed to hash document; metadata skipped"),
-    }
-    // 记录「这份文档的向量是用哪个嵌入模型生成的」，设置页按文档粒度判断是否需要重建索引。
-    let embed_fingerprint = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
-    if let Err(error) = state
-        .store
-        .set_document_embed_model(&source, collection_id, &embed_fingerprint)
-        .await
-    {
-        tracing::warn!(source = %source, error = %format!("{error:#}"), "failed to persist document embed fingerprint");
     }
 
     tracing::info!(
@@ -1319,15 +1333,20 @@ fn slide_xml_to_text(xml: &str) -> String {
     out
 }
 
-/// 解析 .pptx：按页序读取 `ppt/slides/slideN.xml` 抽取正文；每页之间空一行。
+/// 解析 .pptx：按演示文稿可见顺序读取幻灯片抽取正文；每页之间空一行。
+/// 可见顺序取自 `ppt/presentation.xml` 的 `<p:sldIdLst>`，经
+/// `ppt/_rels/presentation.xml.rels` 的 `r:id → Target` 映射到具体 slide 条目；
+/// 缺少 presentation.xml / rels 或解析不到可用列表时，回退到文件名数字序。
 fn extract_pptx_text(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("无法打开文件：{error}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|error| format!("不是有效的 .pptx 文件（{error}）"))?;
-    let slides = numbered_xml_entries(&mut archive, "ppt/slides/slide");
-    if slides.is_empty() {
+    let fallback = numbered_xml_entries(&mut archive, "ppt/slides/slide");
+    if fallback.is_empty() {
         return Err("压缩包内缺少 ppt/slides/slide*.xml".to_string());
     }
+    let slides = pptx_visible_slide_order(&mut archive).unwrap_or(fallback);
+
     let mut out = String::new();
     for (index, name) in slides.iter().enumerate() {
         let xml = read_zip_entry(&mut archive, name, MAX_DOCX_XML_BYTES, "演示文稿")?;
@@ -1338,6 +1357,169 @@ fn extract_pptx_text(path: &Path) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// 规范化 OOXML Relationship Target 到 zip 内条目名（`/` 分隔、无前导 `/`）。
+/// `base_dir` 是关系所在包部件的目录（如 presentation.xml 位于 `ppt/`）。
+fn normalize_rels_target(base_dir: &str, target: &str) -> String {
+    fn push_norm(parts: &mut Vec<String>, seg: &str) {
+        match seg {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(seg.to_string()),
+        }
+    }
+
+    let target = target.trim();
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(relative) = target.strip_prefix('/') {
+        // 包内绝对路径：以 zip 根目录为基准。
+        for seg in relative.split('/').filter(|s| !s.is_empty()) {
+            push_norm(&mut parts, seg);
+        }
+    } else {
+        for seg in base_dir.split('/').filter(|s| !s.is_empty()) {
+            parts.push(seg.to_string());
+        }
+        for seg in target.split('/').filter(|s| !s.is_empty()) {
+            push_norm(&mut parts, seg);
+        }
+    }
+    parts.join("/")
+}
+
+/// 从 `.rels` XML 解析 `Id → Target` 映射（未规范化 Target，保留原文）。
+fn parse_relationship_targets(xml: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find('<') {
+        let tag_start = cursor + rel;
+        let Some(rel_end) = xml[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        let trimmed = xml[tag_start + 1..tag_end].trim();
+        if !trimmed.starts_with('/') {
+            let name = trimmed
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.rsplit(':').next() == Some("Relationship") {
+                if let (Some(id), Some(target)) =
+                    (xml_attr(trimmed, "Id"), xml_attr(trimmed, "Target"))
+                {
+                    map.insert(id.to_string(), target.to_string());
+                }
+            }
+        }
+        cursor = tag_end + 1;
+    }
+    map
+}
+
+/// 读取标签（无前缀局部名）所在区间：返回（开标签结束位置, 闭标签起始位置）。
+fn tag_region(xml: &str, local: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find('<') {
+        let tag_start = cursor + rel;
+        let Some(rel_end) = xml[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        let trimmed = xml[tag_start + 1..tag_end].trim();
+        if trimmed.starts_with('/') {
+            cursor = tag_end + 1;
+            continue;
+        }
+        let name = trimmed
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.rsplit(':').next() == Some(local) {
+            let self_closing = trimmed.ends_with('/');
+            let close_start = if self_closing {
+                tag_end
+            } else {
+                let close_tag = format!("</{name}");
+                xml[tag_end..].find(&close_tag)? + tag_end
+            };
+            return Some((tag_end, close_start));
+        }
+        cursor = tag_end + 1;
+    }
+    None
+}
+
+/// 从 presentation.xml 的 `<p:sldIdLst>` 按文档顺序取出幻灯片关系 ID（`r:id`）。
+fn parse_sld_id_list(xml: &str) -> Option<Vec<String>> {
+    let (open_end, close_start) = tag_region(xml, "sldIdLst")?;
+    let region = &xml[open_end..close_start];
+    let mut rids = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = region[cursor..].find('<') {
+        let tag_start = cursor + rel;
+        let Some(rel_end) = region[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        let trimmed = region[tag_start + 1..tag_end].trim();
+        if !trimmed.starts_with('/') {
+            let name = trimmed
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.rsplit(':').next() == Some("sldId") {
+                let rid = xml_attr(trimmed, "r:id").or_else(|| xml_attr(trimmed, "id"));
+                let Some(rid) = rid else { return None };
+                rids.push(rid.to_string());
+            }
+        }
+        cursor = tag_end + 1;
+    }
+    if rids.is_empty() {
+        None
+    } else {
+        Some(rids)
+    }
+}
+
+/// 按 presentation.xml 的可见顺序解析幻灯片 zip 条目；解析失败返回 `None`（回退数字序）。
+fn pptx_visible_slide_order<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<Vec<String>> {
+    let presentation_xml =
+        read_zip_entry(archive, "ppt/presentation.xml", MAX_DOCX_XML_BYTES, "演示文稿").ok()?;
+    let rels_xml = read_zip_entry(
+        archive,
+        "ppt/_rels/presentation.xml.rels",
+        MAX_DOCX_XML_BYTES,
+        "演示文稿",
+    )
+    .ok()?;
+
+    let rels = parse_relationship_targets(&rels_xml);
+    if rels.is_empty() {
+        return None;
+    }
+    let rids = parse_sld_id_list(&presentation_xml)?;
+    if rids.is_empty() {
+        return None;
+    }
+
+    let mut order = Vec::with_capacity(rids.len());
+    for rid in rids {
+        let target = rels.get(&rid)?;
+        let entry = normalize_rels_target("ppt", target);
+        archive.by_name(&entry).ok()?;
+        order.push(entry);
+    }
+    if order.is_empty() {
+        None
+    } else {
+        Some(order)
+    }
 }
 
 /// 读取 SpreadsheetML 的 `<c ...>` 标签属性值（如 `t="s"`），要求 key 前是空白，避免误匹配 `r` 之类子串。
@@ -1563,9 +1745,10 @@ async fn replace_source(
     source: &str,
     collection_id: &str,
     records: &[ChunkRecord],
+    embed_model: Option<&str>,
 ) -> Result<ReplaceOutcome, AppError> {
     let deleted = store
-        .replace_in_collection(source, collection_id, records)
+        .replace_in_collection(source, collection_id, records, embed_model)
         .await
         .map_err(AppError::internal)?;
     Ok(ReplaceOutcome {
@@ -1813,7 +1996,7 @@ mod tests {
         source: &str,
         records: &[ChunkRecord],
     ) -> Result<ReplaceOutcome, AppError> {
-        replace_source(store, source, crate::store::DEFAULT_COLLECTION_ID, records).await
+        replace_source(store, source, crate::store::DEFAULT_COLLECTION_ID, records, None).await
     }
 
     async fn assert_single_source(store: &ChunkStore, source: &str, count: usize) {
@@ -2316,6 +2499,7 @@ mod tests {
                 record_in("c-0", "sample.md", "test-a"),
                 record_in("c-1", "sample.md", "test-a"),
             ],
+            None,
         )
         .await
         .expect("replace failed");
@@ -2358,6 +2542,7 @@ mod tests {
             "sample.md",
             "coll-a",
             &[record_in("a-0", "sample.md", "coll-a")],
+            None,
         )
         .await
         .expect("replace failed");
@@ -2366,6 +2551,7 @@ mod tests {
             "sample.md",
             "coll-b",
             &[record_in("b-0", "sample.md", "coll-b")],
+            None,
         )
         .await
         .expect("replace failed");
@@ -2383,6 +2569,7 @@ mod tests {
                 record_in("a-1", "sample.md", "coll-a"),
                 record_in("a-2", "sample.md", "coll-a"),
             ],
+            None,
         )
         .await
         .expect("replace failed");
@@ -2565,6 +2752,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 摄入期间即使全局嵌入设置在批次间被切换，整份文档仍使用摄入开始时固定的模型：
+    /// 全部向量来自同一模型，documents.embed_model 记录该模型指纹；事后切到别的模型时
+    /// 指纹汇总能检测到 stale。
+    #[tokio::test]
+    async fn ingest_pins_embed_config_across_batches_and_records_fingerprint() {
+        let (base_url, stub) = spawn_embedding_stub().await;
+        let (dir, store) = temp_store("ingest_pinned_batches").await;
+        let state = test_state(store);
+        let mut cfg = state.configs.snapshot();
+        cfg.embed.base_url = base_url.clone();
+        cfg.embed.model = "model-a".to_string();
+        state.configs.replace(cfg);
+        let fp_a = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+
+        // 12 个小节 → 12 个切片，分两批（8 + 4），覆盖批次间切换场景。
+        let mut content = String::new();
+        for index in 0..12 {
+            content.push_str(&format!(
+                "# 小节 {index}\n\n这是第 {index} 节的正文内容，用于产生独立切片。\n\n"
+            ));
+        }
+        let file = dir.join("pinned.md");
+        std::fs::write(&file, &content).unwrap();
+
+        // 第一批嵌入完成后把全局嵌入设置切成 model-b；文档专用 embedder 仍固定为 model-a。
+        let switched = Arc::new(AtomicBool::new(false));
+        let hook_state = state.clone();
+        let on_chunk = {
+            let switched = switched.clone();
+            move |done: usize, _total: usize| {
+                if done >= 8 && !switched.swap(true, Ordering::Relaxed) {
+                    let mut next = hook_state.configs.snapshot();
+                    next.embed.model = "model-b".to_string();
+                    hook_state.configs.replace(next);
+                }
+            }
+        };
+        let hooks = IngestHooks {
+            cancel: None,
+            on_chunk: Some(&on_chunk),
+        };
+
+        let result = ingest_file(
+            &state,
+            &file,
+            "pinned.md",
+            crate::store::DEFAULT_COLLECTION_ID,
+            &hooks,
+        )
+        .await
+        .expect("ingest 不应返回环境错误");
+        let outcome = match result {
+            FileResult::Success(outcome) => outcome,
+            FileResult::Failed { source, error } => {
+                panic!("摄入失败 {source}: {error}")
+            }
+        };
+        assert_eq!(outcome.summary.chunks, 12);
+
+        // 全部向量都来自 model-a（index 0 = 1.0），没有混入 model-b 的 9.0 向量。
+        let (hits_a, distances_a) = state
+            .store
+            .vector_search_with_distance(&unit_vector(0, 1.0), 20, None)
+            .await
+            .expect("search model-a");
+        assert_eq!(hits_a.len(), 12);
+        assert!(
+            distances_a.iter().all(|d| *d <= 1e-6),
+            "所有向量应来自 model-a"
+        );
+
+        let model = state
+            .store
+            .document_embed_model("pinned.md", crate::store::DEFAULT_COLLECTION_ID)
+            .expect("read embed_model");
+        assert_eq!(model.as_deref(), Some(fp_a.as_str()));
+
+        // 全局已切到 model-b：按当前指纹汇总应判定该文档 stale；按 model-a 指纹则一致。
+        let mut cfg_b = state.configs.snapshot();
+        cfg_b.embed.model = "model-b".to_string();
+        state.configs.replace(cfg_b);
+        let fp_b = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+        let summary_b = state
+            .store
+            .embed_fingerprint_summary(&fp_b)
+            .expect("summary b");
+        assert_eq!(summary_b.mismatched_documents, 1, "文档指纹仍是 model-a，应判定 stale");
+        let summary_a = state
+            .store
+            .embed_fingerprint_summary(&fp_a)
+            .expect("summary a");
+        assert_eq!(summary_a.mismatched_documents, 0);
+
+        stub.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn unit_vector(index: usize, value: f32) -> Vec<f32> {
         let mut vector = vec![0.0_f32; EMBEDDING_DIM];
         vector[index] = value;
@@ -2643,6 +2927,63 @@ mod office_tests {
         let fake = dir.join("fake.pptx");
         std::fs::write(&fake, b"not a zip").unwrap();
         assert!(extract_pptx_text(&fake).is_err());
+    }
+
+    #[test]
+    fn rels_targets_are_normalized_to_zip_entries() {
+        assert_eq!(
+            normalize_rels_target("ppt", "slides/slide3.xml"),
+            "ppt/slides/slide3.xml"
+        );
+        assert_eq!(
+            normalize_rels_target("ppt", "/ppt/slides/slide3.xml"),
+            "ppt/slides/slide3.xml"
+        );
+        assert_eq!(
+            normalize_rels_target("ppt", "../slides/slide2.xml"),
+            "slides/slide2.xml"
+        );
+    }
+
+    #[test]
+    fn extract_pptx_follows_presentation_order_with_rels_mapping() {
+        let dir = TestDir::new("pptx_reorder");
+        let path = dir.join("deck.pptx");
+        // 可见顺序：slide3 → slide1 → slide2；Target 分别用绝对路径、上级相对路径、相对路径三种写法。
+        write_zip(
+            &path,
+            &[
+                ("ppt/presentation.xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId3"/>
+    <p:sldId id="257" r:id="rId1"/>
+    <p:sldId id="258" r:id="rId2"/>
+  </p:sldIdLst>
+</p:presentation>"#),
+                ("ppt/_rels/presentation.xml.rels", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide3.xml"/>
+</Relationships>"#),
+                ("ppt/slides/slide1.xml", r#"<p:sld><a:p><a:r><a:t>封面一</a:t></a:r></a:p></p:sld>"#),
+                ("slides/slide2.xml", r#"<p:sld><a:p><a:r><a:t>第二页</a:t></a:r></a:p></p:sld>"#),
+                ("ppt/slides/slide3.xml", r#"<p:sld><a:p><a:r><a:t>第三页</a:t></a:r></a:p></p:sld>"#),
+            ],
+        );
+        let text = extract_pptx_text(&path).expect("pptx");
+        let ordered = ["第三页", "封面一", "第二页"];
+        let mut last = 0usize;
+        for expected in ordered {
+            let pos = text.find(expected).unwrap_or_else(|| panic!("缺少 {expected}：{text}"));
+            assert!(pos >= last, "可见顺序错误：{text}");
+            last = pos;
+        }
+        // 页码标签与可见顺序一一对应，而不是文件名数字顺序。
+        assert!(text.contains("第 1 页\n第三页"), "{text}");
+        assert!(text.contains("第 2 页\n封面一"), "{text}");
+        assert!(text.contains("第 3 页\n第二页"), "{text}");
     }
 
     #[test]
