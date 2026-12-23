@@ -212,7 +212,6 @@ export default function TopNavigation() {
               </button>
             </Menu.Target>
             <Menu.Dropdown>
-              {token ? <Menu.Label>{displayName}</Menu.Label> : null}
               {!token && (
                 <Menu.Item
                   leftSection={<IconUser size={15} stroke={1.8} />}
