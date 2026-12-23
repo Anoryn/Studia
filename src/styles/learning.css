@@ -307,7 +307,12 @@ button.today-list-row:hover { border-color: var(--brand-line); background: var(-
 
 /* Keep the question in view and give reports a document-like reading column. */
 [data-view="qa"] .ls-page-inner, [data-view="diagnosis"] .ls-page-inner { max-width: 910px; }
-[data-view="qa"].ls-page { overflow: hidden; }
+[data-view="qa"].ls-page {
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  scrollbar-width: none;
+}
+[data-view="qa"].ls-page::-webkit-scrollbar { display: none; }
 [data-view="qa"] .ls-page-inner {
   height: 100%;
   min-height: 0;
@@ -349,11 +354,11 @@ button.today-list-row:hover { border-color: var(--brand-line); background: var(-
   z-index: 10;
   margin-top: auto;
   padding: 13px 14px 14px;
-  border-color: var(--line-strong);
-  border-radius: 18px;
-  background: color-mix(in srgb, var(--surface) 91%, transparent);
-  box-shadow: 0 -8px 30px -24px var(--ink), var(--shadow-float);
-  backdrop-filter: blur(14px);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 [data-view="qa"] .ls-qa-composer-row { align-items: center; gap: 10px; }
 [data-view="qa"] .ls-qa-composer-row .mantine-Textarea-root { min-width: 0; flex: 1; }
@@ -369,6 +374,7 @@ button.today-list-row:hover { border-color: var(--brand-line); background: var(-
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: none;
+  scrollbar-gutter: auto;
   overscroll-behavior: contain;
   gap: 24px;
   padding: 2px 2px 8px;

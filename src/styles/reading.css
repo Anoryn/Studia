@@ -119,6 +119,14 @@
 .ls-chat-scroll { min-height: 0; flex: 1; scrollbar-gutter: stable both-edges; }
 .ls-chat-col { max-width: 808px; padding: 20px 24px 0; margin: 0 auto; }
 .ls-chat[data-empty="true"] .ls-chat-scroll { flex: 0 0 0; overflow: hidden; }
+.ls-chat[data-empty="true"] .ls-composer-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.ls-chat[data-empty="true"] .ls-composer-in { width: 100%; }
 .ls-composer-wrap {
   flex: none;
   padding: 12px 22px 18px;
