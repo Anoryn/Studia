@@ -1,7 +1,7 @@
 # Studia 一键启动 / 停止脚本
 #
 # 启动顺序：模型服务（聊天 9931 / 嵌入 9932 / 重排 9933）→ 后端 3001 → 桌面应用。
-# 已经在运行的端口直接复用，不会重复拉起；本脚本拉起的进程 PID 记录在 logs\launcher-pids.json。
+# 已经在运行的端口直接复用，不会重复拉起；本脚本拉起的进程 PID / 路径 / 启动时间记录在 logs\launcher-pids.json，停止时会先校验身份再杀。
 #
 # 用法：
 #   .\scripts\launch.ps1            一键启动全部并打开桌面应用
@@ -49,20 +49,114 @@ $EmbedModelPath = if ($env:EMBED_MODEL_PATH) { $env:EMBED_MODEL_PATH } else { Jo
 $RerankModelPath = if ($env:RERANK_MODEL_PATH) { $env:RERANK_MODEL_PATH } else { Join-Path $ModelsDir 'bge-reranker-v2-m3\bge-reranker-v2-m3-Q8_0.gguf' }
 
 # ---------------- 记录 PID ----------------
-$pids = @{}
+# 每条记录保存为对象：{ pid, path, startTime, legacy }
+#   pid       进程 ID
+#   path      可执行文件路径（停止时规范化后做大小写不敏感比对）
+#   startTime 进程启动时间（UTC ticks）；停止时与当前进程启动时间比对，避免 PID 被系统复用后误杀无关程序
+#   legacy    旧版纯整数 PID 记录：缺少路径/启动时间，停止时一律不杀
+$records = @{}
 if (Test-Path -LiteralPath $PidFile) {
     try {
         $raw = Get-Content -Raw -LiteralPath $PidFile | ConvertFrom-Json
-        foreach ($prop in $raw.PSObject.Properties) {
-            if ($prop.Value -is [int] -or $prop.Value -is [long]) { $pids[$prop.Name] = [int]$prop.Value }
+        if ($raw) {
+            foreach ($prop in $raw.PSObject.Properties) {
+                $val = $prop.Value
+                if ($null -eq $val) { continue }
+                $rec = $null
+                if ($val -is [int] -or $val -is [long]) {
+                    # 旧格式：纯 PID，无法做身份校验
+                    $rec = [ordered]@{ pid = [int]$val; path = $null; startTime = $null; legacy = $true }
+                } elseif ($val.PSObject.Properties.Name -contains 'pid') {
+                    $startTicks = $null
+                    if ($null -ne $val.startTime) {
+                        try { $startTicks = [long]$val.startTime } catch { $startTicks = $null }
+                    }
+                    $rec = [ordered]@{
+                        pid       = [int]$val.pid
+                        path      = if ($val.path) { [string]$val.path } else { $null }
+                        startTime = $startTicks
+                        legacy    = $false
+                    }
+                }
+                if ($null -ne $rec) { $records[$prop.Name] = $rec }
+            }
         }
-    } catch { $pids = @{} }
+    } catch { $records = @{} }
 }
 
 function Save-Pids {
     try {
-        ($pids | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $PidFile -Encoding UTF8
+        ($records | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $PidFile -Encoding UTF8
     } catch { }
+}
+
+# 规范化路径：转全路径、去除尾部反斜杠并转小写，用于大小写不敏感比对
+function Normalize-Path([string]$Path) {
+    if (-not $Path) { return $null }
+    try { return ([System.IO.Path]::GetFullPath($Path)).TrimEnd('\').ToLowerInvariant() }
+    catch { return $Path.TrimEnd('\').ToLowerInvariant() }
+}
+
+# 从进程对象（必要时用 CIM 兜底）提取 PID / 可执行路径 / 启动时间，生成一条校验记录；
+# 路径或启动时间拿不到时允许留空（降级），但停止时缺少任一项都不会杀。
+function New-ProcessRecord([System.Diagnostics.Process]$Proc, [string]$FallbackPath) {
+    if ($null -eq $Proc) {
+        return [ordered]@{ pid = 0; path = $FallbackPath; startTime = $null; legacy = $false }
+    }
+    $procId = [int]$Proc.Id
+    $path = $null
+    $startTicks = $null
+    try { if ($Proc.Path) { $path = $Proc.Path } } catch { }
+    try { if ($Proc.StartTime) { $startTicks = $Proc.StartTime.ToUniversalTime().Ticks } } catch { }
+    if (-not $path -or $null -eq $startTicks) {
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+            if ($cim) {
+                if (-not $path -and $cim.ExecutablePath) { $path = $cim.ExecutablePath }
+                if ($null -eq $startTicks -and $cim.CreationDate) { $startTicks = $cim.CreationDate.ToUniversalTime().Ticks }
+            }
+        } catch { }
+    }
+    if (-not $path -and $FallbackPath) { $path = $FallbackPath }
+    return [ordered]@{ pid = $procId; path = $path; startTime = $startTicks; legacy = $false }
+}
+
+# 校验当前 PID 对应的进程是否与记录一致：存在、路径一致（规范化、大小写不敏感）、启动时间一致（允许 5 秒精度误差）。
+# 返回 'match' / 'exited' / 'mismatch'；任一项无法获取时按 mismatch 处理，避免误杀。
+function Test-RecordMatch([System.Collections.IDictionary]$Rec) {
+    $procId = [int]$Rec['pid']
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if (-not $proc) { return 'exited' }
+
+    # 路径：先取进程对象，取不到再用 CIM
+    $curPath = $null
+    try { $curPath = $proc.Path } catch { }
+    if (-not $curPath) {
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+            if ($cim) { $curPath = $cim.ExecutablePath }
+        } catch { }
+    }
+    if ($Rec['path']) {
+        if (-not $curPath) { return 'mismatch' }
+        if ((Normalize-Path $curPath) -ne (Normalize-Path $Rec['path'])) { return 'mismatch' }
+    }
+
+    # 启动时间：优先进程对象，CIM 兜底；少量误差用于吸收时钟/精度差异
+    $curTicks = $null
+    try { if ($proc.StartTime) { $curTicks = $proc.StartTime.ToUniversalTime().Ticks } } catch { }
+    if (-not $curTicks) {
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+            if ($cim -and $cim.CreationDate) { $curTicks = $cim.CreationDate.ToUniversalTime().Ticks }
+        } catch { }
+    }
+    if ($null -ne $Rec['startTime']) {
+        if (-not $curTicks) { return 'mismatch' }
+        $diff = [Math]::Abs([long]$curTicks - [long]$Rec['startTime'])
+        if ($diff -gt [TimeSpan]::FromSeconds(5).Ticks) { return 'mismatch' }
+    }
+    return 'match'
 }
 
 # ---------------- 基础工具 ----------------
@@ -158,7 +252,7 @@ function Start-LlamaIfNeeded {
     # 每个模型按自己的任务定上下文与槽位：桌面端基本是单请求串行，--parallel 1 避免为多余槽位分配 KV 缓存。
     $args = @('serve', '--model', $ModelPath, '--alias', $Alias, '--host', '127.0.0.1', '--port', "$Port", '-c', "$CtxSize", '--parallel', "$Parallel", '-ngl', '99') + $ExtraArgs
     $proc = Start-HiddenProcess -FilePath $llama -Arguments $args -Name $Key
-    $pids[$Key] = [int]$proc.Id
+    $records[$Key] = New-ProcessRecord -Proc $proc -FallbackPath $llama
     Save-Pids
     Write-Host ("  [启动] {0} pid={1} 端口={2}" -f $Title, $proc.Id, $Port)
     return $true
@@ -227,15 +321,30 @@ if ($Stop) {
     Write-Host '== 停止 Studia 相关进程 =='
     $appKeys = @('app', 'web', 'server', 'chat', 'embed', 'rerank')
     foreach ($key in $appKeys) {
-        if ($pids.ContainsKey($key)) {
-            $procId = [int]$pids[$key]
-            $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
-            if ($proc) {
-                Stop-Tree -ProcessId $procId
-                Write-Host ("  已停止 {0}（pid={1}，{2}）" -f $key, $procId, $proc.ProcessName)
-            }
-            $pids.Remove($key)
+        if (-not $records.ContainsKey($key)) { continue }
+        $rec = $records[$key]
+        # 旧版记录或启动时信息采集失败：缺少路径/启动时间，无法确认身份，一律不杀
+        if ($rec['legacy'] -or -not $rec['path'] -or $null -eq $rec['startTime']) {
+            Write-Host ("  [跳过] {0}：记录缺少路径/启动时间校验信息，为避免误杀未停止（pid={1}）" -f $key, $rec['pid']) -ForegroundColor Yellow
+            $records.Remove($key)
+            continue
         }
+        $state = Test-RecordMatch $rec
+        if ($state -eq 'exited') {
+            Write-Host ("  [跳过] {0}：pid={1} 已退出" -f $key, $rec['pid'])
+            $records.Remove($key)
+            continue
+        }
+        if ($state -ne 'match') {
+            Write-Host ("  [跳过] {0}：pid={1} 身份校验不一致（可能已被其他程序复用），未停止" -f $key, $rec['pid']) -ForegroundColor Yellow
+            $records.Remove($key)
+            continue
+        }
+        $proc = Get-Process -Id ([int]$rec['pid']) -ErrorAction SilentlyContinue
+        Stop-Tree -ProcessId ([int]$rec['pid'])
+        $procName = if ($proc) { $proc.ProcessName } else { '已退出' }
+        Write-Host ("  已停止 {0}（pid={1}，{2}）" -f $key, $rec['pid'], $procName)
+        $records.Remove($key)
     }
     # 兜底：3001 上如果还有本项目目录下启动的 server.exe（例如桌面壳退出后残留），一并停掉
     try {
@@ -325,7 +434,7 @@ if (Test-Port $BackendPort) {
     if (-not $env:STUDIA_DB_PATH) { $env:STUDIA_DB_PATH = Join-Path $Root 'data\studia.db' }
 
     $server = Start-HiddenProcess -FilePath $serverExe -Arguments @() -Name 'server'
-    $pids['server'] = [int]$server.Id
+    $records['server'] = New-ProcessRecord -Proc $server -FallbackPath $serverExe
     Save-Pids
     Write-Host ("  [启动] 后端 pid={0}（{1}）" -f $server.Id, $serverExe)
 
@@ -355,7 +464,7 @@ if ($NoApp) {
                         try { npm install } finally { Pop-Location }
                     }
                     $web = Start-HiddenProcess -FilePath 'cmd.exe' -Arguments @('/c', 'npm run dev') -Name 'web'
-                    $pids['web'] = [int]$web.Id
+                    $records['web'] = New-ProcessRecord -Proc $web -FallbackPath 'cmd.exe'
                     Save-Pids
                     Write-Host ("  [启动] 前端开发服务器 pid={0}（127.0.0.1:1420）" -f $web.Id)
                     [void](Wait-Http200 -Name 'vite' -HealthUrl 'http://localhost:1420' -Seconds 45)
@@ -365,7 +474,7 @@ if ($NoApp) {
             }
         }
         $app = Start-Process -FilePath $appExe -WorkingDirectory $appDir -PassThru
-        $pids['app'] = [int]$app.Id
+        $records['app'] = New-ProcessRecord -Proc $app -FallbackPath $appExe
         Save-Pids
         Write-Host ("  [启动] Studia 桌面端 pid={0}（{1}）" -f $app.Id, $appExe)
     } else {
@@ -381,7 +490,7 @@ if ($NoApp) {
             try { npm install } finally { Pop-Location }
         }
         $dev = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'npm run tauri dev' -WorkingDirectory $Root -PassThru
-        $pids['app'] = [int]$dev.Id
+        $records['app'] = New-ProcessRecord -Proc $dev -FallbackPath 'cmd.exe'
         Save-Pids
         Write-Host '  [启动] npm run tauri dev（新窗口中）'
     }
