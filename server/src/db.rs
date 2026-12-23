@@ -1,5 +1,5 @@
 //! SQLite 本地数据层：单文件存知识库与账号、学习数据、设置；WAL + 只读连接池，
-//! PRAGMA user_version 迁移，启动时自动生成每日 / 每周快照备份。
+//! PRAGMA user_version 迁移；不自动生成任何备份文件。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,12 +19,6 @@ use crate::error::AppError;
 /// v4 → v5：`documents` 新增 `embed_model`，按文档记录生成向量时的嵌入模型指纹。
 pub const SCHEMA_VERSION: i64 = 5;
 
-/// 数据库文件旁自动备份目录名。
-const BACKUP_DIR: &str = "backups";
-const DAILY_BACKUP_KEEP: usize = 7;
-const WEEKLY_BACKUP_KEEP: usize = 4;
-/// 手动快照（`manual-*.db`）最多保留的份数，避免无限累积。
-const MANUAL_BACKUP_KEEP: usize = 10;
 const READ_POOL_SIZE: usize = 4;
 
 const SCHEMA: &str = r#"
@@ -292,7 +286,8 @@ pub struct BackupEntry {
 }
 
 impl Db {
-    /// 打开（必要时创建）SQLite 文件：PRAGMA → 完整性快检 → 迁移（迁移前备份）→ 每日快照 → 读池。
+    /// 打开（必要时创建）SQLite 文件：PRAGMA → 完整性快检 → PRAGMA user_version 迁移 → 读池。
+    /// 不再自动写每日 / 每周 / 迁移前快照备份。
     pub fn open(path: &str) -> anyhow::Result<Self> {
         register_vec_extension();
         let is_memory = path == ":memory:" || path.starts_with("file::memory:");
@@ -305,12 +300,6 @@ impl Db {
                 }
             }
         }
-
-        let existed_non_empty = db_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false);
 
         let conn = Connection::open(path)?;
         apply_pragmas(&conn, true);
@@ -325,15 +314,6 @@ impl Db {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
 
-        if let (Some(path), true) = (&db_path, existed_non_empty) {
-            if from_version < SCHEMA_VERSION {
-                match backup_to(path, &conn, &format!("pre-migrate-v{from_version}")) {
-                    Ok(dest) => tracing::info!(path = %dest.display(), from_version, "pre-migration sqlite backup written"),
-                    Err(error) => tracing::warn!(%error, "pre-migration sqlite backup failed"),
-                }
-            }
-        }
-
         if migrate_connection(&conn, from_version)? {
             tracing::info!(from_version, to_version = SCHEMA_VERSION, "sqlite schema migrated");
         }
@@ -343,12 +323,6 @@ impl Db {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "expired sessions cleaned up"),
             Err(error) => tracing::warn!(%error, "failed to clean expired sessions"),
-        }
-
-        if let Some(path) = &db_path {
-            if let Err(error) = daily_backup(path, &conn) {
-                tracing::warn!(%error, "daily sqlite backup failed");
-            }
         }
 
         let reads = match &db_path {
@@ -433,7 +407,8 @@ impl Db {
         self.path.as_ref().map(|path| backup_dir_for(path))
     }
 
-    /// 立即生成一份手动备份 `manual-YYYYMMDD-HHMMSS.mmm.db`（毫秒时间戳，避免同一秒连续备份覆盖；只保留最近 `MANUAL_BACKUP_KEEP` 份）。
+    /// 立即生成一份手动备份 `manual-YYYYMMDD-HHMMSS.mmm.db`（毫秒时间戳，避免同一秒连续备份覆盖）。
+    #[allow(dead_code)]
     pub fn backup_now(&self) -> anyhow::Result<BackupEntry> {
         let path = self
             .path
@@ -446,27 +421,24 @@ impl Db {
                 .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
             backup_to(path, &guard, "manual")?
         };
-        if let Some(dir) = dest.parent() {
-            let _ = prune_backups(dir, "manual-", MANUAL_BACKUP_KEEP);
-        }
         tracing::info!(path = %dest.display(), "manual sqlite snapshot written");
         Ok(entry_from_path(&dest))
     }
 
     /// 用指定快照覆盖当前数据库（SQLite Online Backup API，在线恢复，无需停进程）。
     ///
-    /// 安全流程：
+    /// 安全流程（不写任何自动备份文件）：
     /// 1. 把备份复制到系统临时目录，在临时副本上做完整校验（quick_check、Studia 表结构）与迁移；
     ///    校验失败直接中止，绝不触碰线上库；
-    /// 2. 为线上库生成 `pre-restore-*.db` 快照，失败则中止恢复；
+    /// 2. 在临时目录为线上库建立回滚副本，失败则中止恢复；
     /// 3. 用 Backup API 把已迁移的临时副本写入线上库，并校验 quick_check / user_version；
-    /// 4. 任一步在覆盖后失败，自动从 `pre-restore-*.db` 回滚并返回带回滚结果的错误。
+    /// 4. 任一步在覆盖后失败，自动从临时回滚副本还原线上库；临时目录离开作用域即清理。
+    #[allow(dead_code)]
     pub fn restore_from(&self, source: &Path) -> anyhow::Result<()> {
         register_vec_extension();
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("内存数据库不支持恢复"))?;
+        if self.path.is_none() {
+            anyhow::bail!("内存数据库不支持恢复");
+        }
         if !source.is_file() {
             anyhow::bail!("备份文件不存在：{}", source.display());
         }
@@ -510,20 +482,21 @@ impl Db {
         migrate_connection(&temp_conn, version)
             .map_err(|error| anyhow::anyhow!("备份迁移失败，已中止恢复：{error:#}"))?;
 
-        // 2) 写锁内：先做恢复前快照（失败即中止），再把已迁移的临时副本写入线上库。
+        // 2) 写锁内：先在系统临时目录建立线上库的回滚副本（失败即中止），再写入已迁移的临时副本。
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
-        let pre_restore = match backup_to(path, &guard, "pre-restore") {
-            Ok(dest) => {
-                tracing::info!(path = %dest.display(), "pre-restore snapshot written");
-                dest
-            }
-            Err(error) => {
-                anyhow::bail!("恢复前快照失败，已中止恢复：{error:#}");
-            }
-        };
+        let rollback_path = temp_dir.0.join("rollback-copy.db");
+        {
+            let mut rollback_conn = Connection::open(&rollback_path)
+                .map_err(|error| anyhow::anyhow!("无法创建临时回滚副本：{error}"))?;
+            let backup = rusqlite::backup::Backup::new(&guard, &mut rollback_conn)
+                .map_err(|error| anyhow::anyhow!("初始化临时回滚副本失败：{error}"))?;
+            backup
+                .run_to_completion(256, Duration::from_millis(5), None)
+                .map_err(|error| anyhow::anyhow!("恢复前临时回滚副本创建失败：{error}"))?;
+        }
 
         let restore_result: anyhow::Result<()> = (|| {
             {
@@ -552,33 +525,25 @@ impl Db {
         })();
 
         if let Err(error) = restore_result {
-            // 4) 覆盖已开始后失败：自动从恢复前快照回滚线上库。
-            let rollback = backup_file_into_connection(&pre_restore, &mut guard);
+            // 4) 覆盖已开始后失败：自动从临时回滚副本还原线上库。
+            let rollback = backup_file_into_connection(&rollback_path, &mut guard);
             drop(guard);
             return Err(match rollback {
-                Ok(()) => anyhow::anyhow!(
-                    "恢复失败，已从恢复前快照回滚（{}）：{error:#}",
-                    pre_restore.display()
-                ),
+                Ok(()) => anyhow::anyhow!("恢复失败，已从临时副本回滚：{error:#}"),
                 Err(rollback_error) => anyhow::anyhow!(
-                    "恢复失败且回滚失败（恢复前快照：{}）：{error:#}；回滚错误：{rollback_error:#}",
-                    pre_restore.display()
+                    "恢复失败且回滚失败：{error:#}；回滚错误：{rollback_error:#}"
                 ),
             });
         }
 
         let _ = cleanup_expired_sessions(&guard);
         drop(guard);
-        let _ = prune_backups(&backup_dir_for(path), "pre-restore-", 3);
-        tracing::info!(
-            source = %source.display(),
-            pre_restore = %pre_restore.display(),
-            "database restored from snapshot"
-        );
+        tracing::info!(source = %source.display(), "database restored from snapshot");
         Ok(())
     }
 
     /// 把 `backups/` 里的某个快照导出到指定路径（覆盖已存在的目标文件）。
+    #[allow(dead_code)]
     pub fn export_backup(&self, name: &str, target: &Path) -> anyhow::Result<PathBuf> {
         let dir = self
             .backups_dir()
@@ -600,6 +565,7 @@ impl Db {
     }
 
     /// 列出 `backups/` 下的全部 `.db` 快照（新 → 旧）。
+    #[allow(dead_code)]
     pub fn list_backups(&self) -> anyhow::Result<Vec<BackupEntry>> {
         let Some(dir) = self.backups_dir() else {
             return Ok(Vec::new());
@@ -619,6 +585,7 @@ impl Db {
 }
 
 /// 恢复流程的临时目录守卫：无论成功失败，离开作用域时整体清理。
+#[allow(dead_code)]
 struct TempRestoreDir(PathBuf);
 
 impl Drop for TempRestoreDir {
@@ -628,6 +595,7 @@ impl Drop for TempRestoreDir {
 }
 
 /// 把磁盘上的 SQLite 快照整体写回目标连接（恢复失败时回滚用）。
+#[allow(dead_code)]
 fn backup_file_into_connection(source: &Path, target: &mut Connection) -> anyhow::Result<()> {
     let src = Connection::open(source)
         .map_err(|error| anyhow::anyhow!("无法打开快照 {}：{error}", source.display()))?;
@@ -900,14 +868,16 @@ fn backup_dir_for(db_path: &Path) -> PathBuf {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join(BACKUP_DIR)
+        .join("backups")
 }
 
+#[allow(dead_code)]
 fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
 /// 用 `VACUUM INTO` 生成一致性快照（WAL 模式下直接拷文件可能拿到半截事务，不能这么做）。
+#[allow(dead_code)]
 fn vacuum_into(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -922,6 +892,7 @@ fn vacuum_into(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn backup_to(db_path: &Path, conn: &Connection, prefix: &str) -> anyhow::Result<PathBuf> {
     // 带毫秒：同一秒内多次恢复 / 迁移（如连续重试）不会互相覆盖回滚点。
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
@@ -930,57 +901,9 @@ fn backup_to(db_path: &Path, conn: &Connection, prefix: &str) -> anyhow::Result<
     Ok(dest)
 }
 
-/// 每日一次 `studia-YYYYMMDD.db`、每周一次 `studia-week-YYYY-Www.db`；各保留最近 7 / 4 份。
-fn daily_backup(db_path: &Path, conn: &Connection) -> anyhow::Result<()> {
-    let dir = backup_dir_for(db_path);
-    let now = chrono::Local::now();
-
-    let daily = dir.join(format!("studia-{}.db", now.format("%Y%m%d")));
-    if !daily.exists() {
-        vacuum_into(conn, &daily)?;
-        tracing::info!(path = %daily.display(), "daily sqlite snapshot written");
-    }
-
-    let weekly = dir.join(format!("studia-week-{}.db", now.format("%G-W%V")));
-    if !weekly.exists() {
-        vacuum_into(conn, &weekly)?;
-    }
-
-    prune_backups(&dir, "studia-", DAILY_BACKUP_KEEP)?;
-    prune_backups(&dir, "studia-week-", WEEKLY_BACKUP_KEEP)?;
-    prune_backups(&dir, "manual-", MANUAL_BACKUP_KEEP)?;
-    Ok(())
-}
-
 /// 删除已过期的会话令牌；`now_iso` 与本模块写入的 `expires_at` 格式一致，可直接字符串比较。
 fn cleanup_expired_sessions(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_iso()])
-}
-
-fn prune_backups(dir: &Path, prefix: &str, keep: usize) -> anyhow::Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                return false;
-            };
-            if prefix == "studia-" && name.starts_with("studia-week-") {
-                return false;
-            }
-            name.starts_with(prefix) && name.ends_with(".db")
-        })
-        .collect();
-    files.sort();
-    if files.len() > keep {
-        for old in &files[..files.len() - keep] {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Ok(())
 }
 
 /// 当前本地时间的 ISO 字符串（带时区偏移）。
@@ -1141,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_file_db_writes_valid_daily_and_weekly_snapshots() {
+    fn opening_file_db_does_not_write_automatic_snapshots() {
         let dir = crate::test_util::TestDir::new("backup_daily");
         let db_path = dir.join("studia.db");
 
@@ -1155,27 +1078,20 @@ mod tests {
 
         let backup_dir = dir.join("backups");
         let files: Vec<String> = std::fs::read_dir(&backup_dir)
-            .expect("backups dir")
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            files.iter().any(|name| name.starts_with("studia-") && !name.starts_with("studia-week-") && name.ends_with(".db")),
-            "应写每日快照：{files:?}"
-        );
-        assert!(
-            files.iter().any(|name| name.starts_with("studia-week-") && name.ends_with(".db")),
-            "应写每周快照：{files:?}"
-        );
+            .ok()
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(files.is_empty(), "打开数据库不应自动写任何备份：{files:?}");
+        assert!(!backup_dir.exists(), "不应自动创建 backups 目录");
 
-        let daily = files
-            .iter()
-            .find(|name| name.starts_with("studia-") && !name.starts_with("studia-week-"))
+        let check: String = db
+            .with(|conn| conn.query_row("PRAGMA quick_check", [], |row| row.get(0)))
             .unwrap();
-        let snapshot = Connection::open(backup_dir.join(daily)).expect("open snapshot");
-        let check: String = snapshot
-            .query_row("PRAGMA quick_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(check, "ok", "快照文件必须是完整可读的 SQLite 库");
+        assert_eq!(check, "ok", "数据库本身必须完整可读");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1315,7 +1231,7 @@ mod restore_tests {
     }
 
     #[test]
-    fn restore_writes_pre_restore_snapshot_on_success() {
+    fn restore_does_not_write_automatic_snapshot_and_restores_data() {
         let dir = crate::test_util::TestDir::new("restore_pre_snapshot");
         let db_path = dir.join("studia.db");
         let db = Db::open(db_path.to_str().unwrap()).expect("open");
@@ -1326,7 +1242,7 @@ mod restore_tests {
             )
         })
         .unwrap();
-        let entry = db.backup_now().expect("backup");
+        let entry = db.backup_now().expect("manual backup");
         db.with(|conn| conn.execute("UPDATE app_settings SET value = 'v2' WHERE key = 'probe'", []))
             .unwrap();
 
@@ -1338,11 +1254,10 @@ mod restore_tests {
             .expect("read backups")
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(
-            names
-                .iter()
-                .any(|name| name.starts_with("pre-restore-") && name.ends_with(".db")),
-            "恢复前必须写入 pre-restore 快照：{names:?}"
+        assert_eq!(
+            names,
+            vec![entry.name.clone()],
+            "恢复不应生成 pre-restore 等自动快照：{names:?}"
         );
         let value: String = db
             .with(|conn| {

@@ -102,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // 单库：知识库（documents / chunks / chunk_vectors）+ 账号、学习数据、应用设置共用一个 SQLite 文件。
-    // 结构迁移（PRAGMA user_version）、迁移前备份与每日/每周快照都在 Db::open 内完成。
+    // 结构迁移（PRAGMA user_version）在 Db::open 内完成，不再自动生成任何备份文件。
     let sqlite = Db::open(&db_path)?;
     let store = ChunkStore::new(sqlite.clone());
 

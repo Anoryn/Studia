@@ -1348,13 +1348,17 @@ mod tests {
             .expect("reopen migrated store");
         assert_eq!(reopened.count_all().await.unwrap(), 2);
 
-        // 迁移前应自动留了一份 v0 备份。
+        // 迁移不再自动写 pre-migrate-v0 备份文件。
         let pre_migrate: Vec<String> = std::fs::read_dir(dir.join("backups"))
-            .expect("backups dir")
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("pre-migrate-v0-"))
-            .collect();
-        assert!(!pre_migrate.is_empty(), "旧库迁移前必须先自动备份");
+            .ok()
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("pre-migrate-v0-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(pre_migrate.is_empty(), "旧库迁移不应再自动备份：{pre_migrate:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

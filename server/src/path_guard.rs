@@ -113,25 +113,24 @@ impl PathGuard {
         Ok(path)
     }
 
-    /// 外部恢复源校验：允许任意外部 `.db` 快照（外带备份功能），但拒绝把数据库本体当恢复源、
-    /// 拒绝 `\\?\` 设备路径与非 `.db` 文件。`path` 分支与备份列表分支互补。
+    /// 归档导入源校验：只允许外部 `.json` 数据归档，
+    /// 并拒绝数据库本体、数据目录 / 备份目录与系统敏感路径。
     pub fn check_restore_source(&self, raw: &str) -> Result<PathBuf, AppError> {
         let path = self.normalize_user_path(raw)?;
-        if !path
+        let is_supported = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("db"))
-            .unwrap_or(false)
-        {
-            return Err(AppError::bad_request("恢复文件必须是 .db 快照"));
+            .map(|ext| ext.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if !is_supported {
+            return Err(AppError::bad_request("归档文件必须是 .json 文件"));
         }
-        // 恢复源只需排除「当前数据库本体」（自我覆盖），其余路径是外带备份的正常使用场景。
-        // 注意：backups 目录里的快照本身就是合法恢复源，不能按受保护目录一律拦截。
         for protected in &self.protected_files {
             if compare_key(&path) == compare_key(protected) {
-                return Err(AppError::bad_request("不能把当前数据库作为恢复源"));
+                return Err(AppError::bad_request("不能把当前数据库作为导入源"));
             }
         }
+        self.reject_dangerous(&path, true)?;
         Ok(path)
     }
 
@@ -287,10 +286,12 @@ mod tests {
     }
 
     #[test]
-    fn restore_allows_external_db_but_rejects_self() {
+    fn restore_allows_external_json_but_rejects_self() {
         let guard = guard();
-        assert!(guard.check_restore_source("D:/backup/studia-1.db").is_ok());
+        assert!(guard.check_restore_source("D:/backup/studia-archive.json").is_ok());
+        assert!(guard.check_restore_source("D:/backup/studia-1.db").is_err());
         assert!(guard.check_restore_source("C:/apps/studia/data/studia.db").is_err());
+        assert!(guard.check_restore_source("C:/apps/studia/data/archive.json").is_err());
         assert!(guard.check_restore_source("D:/backup/note.txt").is_err());
     }
 }
