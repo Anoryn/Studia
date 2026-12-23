@@ -1013,7 +1013,7 @@ export default function SettingsPage() {
                 extra={<span className="ls-chip">最新 v{UPDATE_ANNOUNCEMENTS[0]?.version ?? "—"}</span>}
               >
                 <div className="ls-changelog-list">
-                  {UPDATE_ANNOUNCEMENTS.map((item, index) => (
+                  {UPDATE_ANNOUNCEMENTS.slice(0, 3).map((item, index) => (
                     <article
                       key={item.version}
                       className={`ls-changelog-item${index === 0 ? " is-latest" : ""}`}
