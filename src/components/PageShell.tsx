@@ -10,7 +10,7 @@ export interface PageShellProps {
 }
 
 const tools = [
-  ["/study", "今日"],
+  ["/study", "今日学习"],
   ["/plans", "学习计划"],
   ["/checkin", "每日打卡"],
   ["/mistakes", "错题本"],

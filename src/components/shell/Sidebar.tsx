@@ -39,7 +39,7 @@ const assistant = [
   { to: "/assistant?tab=diagnosis", label: "学习诊断", icon: IconChartLine },
 ];
 
-/** 保留学习空间的直达入口，箭头菜单可直接跳转到具体工具。 */
+/** 保留今日学习的直达入口，箭头菜单可直接跳转到具体工具。 */
 export default function TopNavigation() {
   const { setColorScheme } = useMantineColorScheme();
   const scheme = useComputedColorScheme("light");
@@ -165,7 +165,7 @@ export default function TopNavigation() {
           <NavLink to="/documents"><IconBooks />知识库</NavLink>
           <NavLink to="/papers"><IconFeather />创作论文</NavLink>
           {[
-            { title: "学习空间", menu: "学习工具", icon: IconSchool, to: "/study", items: lessons,
+            { title: "今日学习", menu: "学习工具", icon: IconSchool, to: "/study", items: lessons,
               active: pathname === "/study" || lessons.some((item) => item.to === pathname) },
             { title: "AI 助手", menu: "AI 助手功能", icon: IconMessageDots, to: assistant[0].to, items: assistant,
               active: pathname === "/assistant" },

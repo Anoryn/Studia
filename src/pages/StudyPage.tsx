@@ -1,651 +1,73 @@
-import { ActionIcon, Alert, Button, Progress, Tooltip } from "@mantine/core";
+import { ActionIcon, Alert, Button, Progress } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import {
-  IconAlertCircle,
-  IconAlertTriangle,
-  IconArrowRight,
-  IconCalendarCheck,
-  IconCheck,
-  IconCircleCheck,
-  IconNotebook,
-  IconRefresh,
-  IconRepeat,
-  IconX,
-} from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { IconAlertCircle, IconArrowRight, IconBook2, IconCalendarCheck, IconCheck, IconCircleCheck, IconClock, IconMessageCircle, IconRefresh, IconRepeat, IconTargetArrow } from "@tabler/icons-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import MathText from "../components/MathText";
 import PageShell from "../components/PageShell";
 import { SkeletonCard, SkeletonLine } from "../components/Skeleton";
-import {
-  dashboard,
-  dataOverview,
-  overdue,
-  todayTasks,
-  updateWeakPointStatus,
-  weakPoints,
-  type DashboardData,
-  type OverdueItem,
-  type OverviewData,
-  type TodayTask,
-  type WeakPoint,
-} from "../lib/studyApi";
+import { completeTask, dataOverview, listMistakes, listReviews, listTasks, todayTasks, updateWeakPointStatus, weakPoints, type MistakeItem, type OverviewData, type ReviewItem, type TaskItem, type TodayTask, type WeakPoint } from "../lib/studyApi";
 import { useAuthStore } from "../stores/authStore";
 
-interface StudyData {
-  summary: DashboardData;
-  today: TodayTask[];
-  weak: WeakPoint[];
-  overdue: OverdueItem[];
-  overview: OverviewData;
-}
-
+interface StudyData { today: TodayTask[]; tasks: TaskItem[]; reviews: ReviewItem[]; mistakes: MistakeItem[]; weak: WeakPoint[]; overview: OverviewData }
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+function todayString() { const now = new Date(); return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`; }
+function greeting(hour: number) { if (hour >= 5 && hour < 11) return "早上好"; if (hour >= 11 && hour < 13) return "中午好"; if (hour >= 13 && hour < 18) return "下午好"; if (hour >= 18 && hour < 23) return "晚上好"; return "夜深了"; }
+function formatMinutes(minutes: number) { if (minutes < 60) return `${minutes} 分钟`; const hours = Math.floor(minutes / 60); const rest = minutes % 60; return rest === 0 ? `${hours} 小时` : `${hours} 小时 ${rest} 分钟`; }
+function relativeReviewDate(date: string, today: string) { if (date < today) return "已逾期"; if (date === today) return "今天复习"; return `${date.slice(5, 7)}月${date.slice(8, 10)}日复习`; }
 
-function greetingByHour(hour: number): string {
-  if (hour >= 5 && hour < 11) return "早上好";
-  if (hour >= 11 && hour < 13) return "中午好";
-  if (hour >= 13 && hour < 18) return "下午好";
-  if (hour >= 18 && hour < 23) return "晚上好";
-  return "夜深了";
+type Recommendation = { eyebrow: string; title: string; reason: string; action: string; route: string; icon: typeof IconRepeat; tone: "brand" | "orange" | "teal" };
+function buildRecommendation(data: StudyData, date: string): Recommendation {
+  const overdue = data.reviews.filter((item) => item.reviewDate < date);
+  const dueReviews = data.reviews.filter((item) => item.reviewDate <= date);
+  const openWeak = data.weak.filter((item) => item.status === "open");
+  const openTask = data.tasks.find((item) => !item.completed);
+  const openPlan = data.today.find((item) => !(item.checkedIn && item.status === "completed"));
+  if (overdue.length > 0) return { eyebrow: "优先处理", title: `先复习「${overdue[0].title}」`, reason: `这条复习已经逾期${overdue.length > 1 ? `，还有 ${overdue.length - 1} 条待处理` : ""}。现在完成一次，后续间隔会重新安排。`, action: "开始复习", route: "/review", icon: IconRepeat, tone: "orange" };
+  if (dueReviews.length > 0) return { eyebrow: "今天最值得做", title: `复习「${dueReviews[0].title}」`, reason: `今天有 ${dueReviews.length} 条复习内容到期，先完成一条可以保持记忆间隔。`, action: "开始复习", route: "/review", icon: IconRepeat, tone: "brand" };
+  if (openTask) return { eyebrow: "接着完成", title: openTask.title, reason: openTask.description || "这是今天安排的具体任务，完成后会自动计入计划进度。", action: "打开任务", route: "/plans", icon: IconTargetArrow, tone: "brand" };
+  if (openPlan) return { eyebrow: "今天的主线", title: openPlan.planName, reason: openPlan.dailyTasks || "按计划记录今天的学习进度，结束后写下还没弄懂的内容。", action: "开始打卡", route: "/checkin", icon: IconCalendarCheck, tone: "teal" };
+  if (data.mistakes.length > 0 || openWeak.length > 0) return { eyebrow: "巩固薄弱点", title: openWeak[0]?.name || `处理「${data.mistakes[0].title}」`, reason: openWeak.length > 0 ? `这个薄弱点出现了 ${openWeak[0].frequency} 次，花一点时间处理它。` : "把最近的错题重新做一遍，确认自己已经掌握。", action: openWeak.length > 0 ? "查看薄弱点" : "打开错题本", route: openWeak.length > 0 ? "/study#weak-points" : "/mistakes", icon: IconBook2, tone: "orange" };
+  return { eyebrow: "今天可以开始了", title: "建立一个小的学习动作", reason: "还没有待处理的内容。先从一份资料、一个问题或一次专注计时开始。", action: "打开知识库", route: "/documents", icon: IconBook2, tone: "brand" };
 }
+function Stat({ label, value, hint }: { label: string; value: string | number; hint: string }) { return <div className="today-stat"><div className="today-stat-value">{value}</div><div className="today-stat-label">{label}</div><div className="today-stat-hint">{hint}</div></div>; }
 
-/** 数字滚动：首次进入页面时从 0 递增到目标值（减少动态偏好下直接显示终值）。 */
-function useCountUp(target: number, decimals = 0): string {
-  const [display, setDisplay] = useState(0);
-  useEffect(() => {
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      setDisplay(target);
-      return;
-    }
-    let raf = 0;
-    const startedAt = performance.now();
-    const duration = 720;
-    const tick = (now: number) => {
-      const progress = Math.min(1, (now - startedAt) / duration);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplay(target * eased);
-      if (progress < 1) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [target]);
-  return display.toFixed(decimals);
-}
-
-function heatLevel(minutes: number, checkedIn: boolean): number {
-  if (!checkedIn) return 0;
-  if (minutes <= 30) return 1;
-  if (minutes <= 60) return 2;
-  if (minutes <= 120) return 3;
-  return 4;
-}
-
-const STATUS_LABEL: Record<string, string> = {
-  completed: "已完成",
-  partial: "部分完成",
-  incomplete: "未完成",
-};
-
-function parseDate(value: string): Date {
-  const [y, m, d] = value.split("-").map(Number);
-  return new Date(y, (m || 1) - 1, d || 1);
-}
-
-function StudyTotal({ label, value, decimals = 0, unit }: {
-  label: string;
-  value: number;
-  decimals?: number;
-  unit: string;
-}) {
-  const shown = useCountUp(value, decimals);
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd><strong>{shown}</strong>{unit}</dd>
-    </div>
-  );
-}
-
-/** 学习空间：今日（任务 + 待处理）+ 节奏（柱状图 + 热力图）+ 概览统计。 */
 export default function StudyPage() {
   const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
-  const [state, setState] = useState<
-    | { status: "loading" }
-    | { status: "success"; data: StudyData }
-    | { status: "error"; message: string }
-  >({ status: "loading" });
+  const date = todayString();
+  const [state, setState] = useState<{ status: "loading" } | { status: "success"; data: StudyData } | { status: "error"; message: string }>({ status: "loading" });
+  const [taskBusy, setTaskBusy] = useState<string | null>(null);
   const [weakBusy, setWeakBusy] = useState<string | null>(null);
-
   const load = useCallback(async () => {
     setState({ status: "loading" });
     try {
-      const [summary, today, weak, overdueItems, overviewData] = await Promise.all([
-        dashboard(),
-        todayTasks(),
-        weakPoints(),
-        overdue(),
-        dataOverview(84),
-      ]);
-      setState({
-        status: "success",
-        data: {
-          summary,
-          today: today.items,
-          weak,
-          overdue: overdueItems,
-          overview: overviewData,
-        },
-      });
-    } catch (error) {
-      setState({
-        status: "error",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const handleWeakStatus = async (id: string, status: "resolved" | "ignored") => {
-    setWeakBusy(id);
-    try {
-      await updateWeakPointStatus(id, status);
-      setState((prev) => {
-        if (prev.status !== "success") return prev;
-        return {
-          status: "success",
-          data: {
-            ...prev.data,
-            weak: prev.data.weak.map((point) =>
-              point.id === id ? { ...point, status } : point,
-            ),
-          },
-        };
-      });
-      notifications.show({
-        message: status === "resolved" ? "已标记为掌握" : "已忽略该薄弱点",
-        color: status === "resolved" ? "green" : "gray",
-      });
-    } catch (error) {
-      notifications.show({
-        message: error instanceof Error ? error.message : String(error),
-        color: "red",
-      });
-    } finally {
-      setWeakBusy(null);
-    }
-  };
-
+      const [today, tasks, reviews, mistakes, weak, overview] = await Promise.all([todayTasks(), listTasks({ taskDate: date }), listReviews("pending"), listMistakes({ status: "open" }), weakPoints(), dataOverview(30)]);
+      setState({ status: "success", data: { today: today.items, tasks, reviews, mistakes, weak, overview } });
+    } catch (error) { setState({ status: "error", message: error instanceof Error ? error.message : String(error) }); }
+  }, [date]);
+  useEffect(() => { void load(); }, [load]);
   const data = state.status === "success" ? state.data : null;
-  const now = new Date();
-  const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日 · ${WEEKDAYS[now.getDay()]}`;
+  const recommendation = data ? buildRecommendation(data, date) : null;
+  const completedTasks = data?.tasks.filter((item) => item.completed).length ?? 0;
+  const openTodayPlans = data?.today.filter((item) => !(item.checkedIn && item.status === "completed")).length ?? 0;
+  const dueReviews = data?.reviews.filter((item) => item.reviewDate <= date).length ?? 0;
+  const openWeak = data?.weak.filter((item) => item.status === "open") ?? [];
   const displayName = user?.nickname || user?.username || "同学";
-  const greeting = `${greetingByHour(now.getHours())}，${displayName}`;
-
-  const todayTotal = data?.today.length ?? 0;
-  const todayDone = data?.today.filter((t) => t.checkedIn && t.status === "completed").length ?? 0;
-  const openMistakes = data?.overview.totals.openMistakes ?? 0;
-  const pendingReviews = data?.overview.totals.pendingReviews ?? 0;
-  const remainingToday = Math.max(0, todayTotal - todayDone);
-
-  let subtitle = "开始今天的学习吧";
-  if (data) {
-    if (todayTotal === 0) subtitle = "今天还没有安排";
-    else if (remainingToday === 0) subtitle = "今天的任务已全部完成";
-    else subtitle = `还有 ${remainingToday} 个计划待完成`;
-  }
-
-  const totalMinutes = data?.overview.totals.totalMinutes ?? 0;
-  const durationValue = totalMinutes < 60 ? totalMinutes : totalMinutes / 60;
-  const durationDecimals = totalMinutes < 60 ? 0 : 1;
-  const durationUnit = totalMinutes < 60 ? "分钟" : "小时";
-  const daily14 = data ? data.overview.daily.slice(-14) : [];
-  const maxMinutes = Math.max(1, ...daily14.map((day) => day.minutes));
-  const total14 = daily14.reduce((sum, day) => sum + day.minutes, 0);
-  const heat = data ? data.overview.daily.slice(-84) : [];
-  const heatMax = Math.max(0, ...heat.map((day) => day.minutes));
-  const heatChecked = heat.filter((day) => day.checkedIn).length;
-  const todayDate = heat.length ? heat[heat.length - 1].date : "";
-  const openWeak = data ? data.weak.filter((point) => point.status === "open") : [];
-  const handledWeak = data ? data.weak.filter((point) => point.status !== "open") : [];
-
-  // 热力图：按周一为每列起点对齐，列数 = ceil((offset + 84) / 7)
-  const heatLayout = useMemo(() => {
-    if (heat.length === 0) return { offset: 0, weeks: 0, months: [] as { col: number; label: string }[] };
-    const first = parseDate(heat[0].date);
-    const offset = (first.getDay() + 6) % 7;
-    const weeks = Math.ceil((offset + heat.length) / 7);
-    const months: { col: number; label: string }[] = [];
-    for (let col = 0; col < weeks; col++) {
-      const index = col * 7 - offset;
-      const day = index < 0 ? first : parseDate(heat[Math.min(index, heat.length - 1)].date);
-      const label = `${day.getMonth() + 1}月`;
-      if (months.length === 0 || months[months.length - 1].label !== label) {
-        if (months.length === 0 || col - months[months.length - 1].col >= 2) months.push({ col, label });
-      }
-    }
-    return { offset, weeks, months };
-  }, [heat]);
-
-  return (
-    <PageShell
-      title={greeting}
-      description={`${dateLabel} · ${subtitle}`}
-      actions={
-        <>
-          <ActionIcon
-            variant="default"
-            size={34}
-            radius={8}
-            aria-label="刷新"
-            title="刷新"
-            onClick={() => void load()}
-          >
-            <IconRefresh size={16} stroke={1.8} />
-          </ActionIcon>
-          <Button
-            size="sm"
-            leftSection={<IconCalendarCheck size={15} stroke={2} />}
-            onClick={() => navigate("/checkin")}
-          >
-            去打卡
-          </Button>
-        </>
-      }
-    >
-      {state.status === "loading" && (
-        <div className="ls-stack" aria-busy="true" aria-label="加载学习数据">
-          <div
-            className="ls-card"
-            style={{ display: "flex", gap: 28, padding: "18px 16px", flexWrap: "wrap" }}
-          >
-            {[0, 1, 2].map((i) => (
-              <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 160 }}>
-                <SkeletonLine w={34} h={34} style={{ borderRadius: 10 }} />
-                <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                  <SkeletonLine w={64} h={14} />
-                  <SkeletonLine w={88} h={9} />
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="ls-study-grid">
-            <SkeletonCard lines={4} padding={20} linesWidth={["32%", "94%", "90%", "70%"]} />
-            <SkeletonCard lines={5} padding={20} linesWidth={["26%", "88%", "80%", "76%", "64%"]} />
-          </div>
-          <div className="ls-study-grid">
-            <SkeletonCard lines={3} padding={20} />
-            <SkeletonCard lines={3} padding={20} />
-          </div>
-        </div>
-      )}
-
-      {state.status === "error" && (
-        <Alert
-          color="red"
-          variant="light"
-          icon={<IconAlertCircle size={16} />}
-          title="加载学习数据失败"
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" }}>
-            <span>{state.message}</span>
-            <Button size="compact-xs" variant="light" color="red" onClick={() => void load()}>
-              重试
-            </Button>
-          </div>
-        </Alert>
-      )}
-
-      {data && (
-        <>
-          {data.overdue.length > 0 && (
-            <div className="ls-banner">
-              <IconAlertTriangle size={17} stroke={1.9} />
-              <div className="ls-banner-body">
-                有 {data.overdue.length} 个学习计划已逾期：
-                {data.overdue
-                  .slice(0, 2)
-                  .map((item) => `「${item.planName}」逾期 ${item.overdueDays} 天`)
-                  .join("，")}
-                {data.overdue.length > 2 ? " 等" : ""}
-              </div>
-              <Button variant="subtle" color="orange" size="compact-xs" onClick={() => navigate("/plans")}>
-                去处理
-              </Button>
-            </div>
-          )}
-
-          <div className="ls-study-grid daybook">
-            <section className="ls-card ls-card-pad" style={{ display: "flex", flexDirection: "column" }}>
-              <div className="ls-card-head">
-                <div>
-                  <div className="ls-section-title">今日任务</div>
-                  <div className="ls-section-sub">
-                    {todayTotal > 0 ? `已完成 ${todayDone} / ${todayTotal}` : "按计划记录今天的进度"}
-                  </div>
-                </div>
-                {todayTotal > 0 && (
-                  <span className="ls-chip" data-tone={remainingToday === 0 ? "green" : "brand"}>
-                    {remainingToday === 0 ? "已全部完成" : `还剩 ${remainingToday} 个`}
-                  </span>
-                )}
-              </div>
-
-              {data.today.length === 0 ? (
-                <div className="ls-empty">
-                  <div className="ls-empty-icon">
-                    <IconCalendarCheck size={22} stroke={1.7} />
-                  </div>
-                  <div className="ls-empty-title">今天还没有学习计划</div>
-                  <div>定一个小目标，打卡从这里开始</div>
-                  <Button
-                    className="ls-empty-cta"
-                    size="xs"
-                    onClick={() => navigate("/plans")}
-                  >
-                    创建学习计划
-                  </Button>
-                </div>
-              ) : (
-                <div className="ls-stack-sm">
-                  {data.today.map((task) => {
-                    const done = task.checkedIn && task.status === "completed";
-                    return (
-                      <button
-                        key={task.planId}
-                        type="button"
-                        className="ls-task-row"
-                        onClick={() => navigate("/checkin")}
-                      >
-                        <span className="ls-check" data-done={done} data-static="true">
-                          <IconCheck size={13} stroke={3} />
-                        </span>
-                        <span className="ls-task-main">
-                          <span className="ls-task-name" style={{ display: "block" }}>
-                            {task.planName}
-                          </span>
-                          <span className="ls-task-sub" style={{ display: "block" }}>
-                            {task.dailyTasks ? (
-                              <MathText inline content={task.dailyTasks} />
-                            ) : (
-                              "（未填写每日任务）"
-                            )}
-                          </span>
-                        </span>
-                        <span
-                          className="ls-chip"
-                          data-tone={
-                            task.checkedIn && task.status
-                              ? task.status === "completed"
-                                ? "green"
-                                : task.status === "partial"
-                                  ? "orange"
-                                  : "red"
-                              : undefined
-                          }
-                        >
-                          {task.checkedIn && task.status
-                            ? `${STATUS_LABEL[task.status] ?? task.status} · ${task.studyDuration} 分钟`
-                            : "未打卡"}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {todayTotal > 0 && (
-                <div
-                  style={{
-                    marginTop: "auto",
-                    paddingTop: 18,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 12,
-                  }}
-                >
-                  <Progress
-                    value={Math.round((todayDone / todayTotal) * 100)}
-                    size={6}
-                    style={{ flex: 1 }}
-                    aria-label="今日完成进度"
-                  />
-                  <Button
-                    variant="subtle"
-                    size="compact-xs"
-                    rightSection={<IconArrowRight size={13} stroke={1.9} />}
-                    onClick={() => navigate("/checkin")}
-                  >
-                    去打卡
-                  </Button>
-                </div>
-              )}
-            </section>
-
-            <section className="ls-card ls-card-pad">
-              <div className="ls-card-head">
-                <div>
-                  <div className="ls-section-title">温故</div>
-                  <div className="ls-section-sub">回到错题和待复习的知识点</div>
-                </div>
-              </div>
-
-              <div style={{ margin: "0 -8px" }}>
-                <button type="button" className="ls-pending-row" onClick={() => navigate("/mistakes")}>
-                  <span className="ls-soft" data-tone="rose">
-                    <IconNotebook size={17} stroke={1.9} />
-                  </span>
-                  <span className="ls-pending-label">
-                    <span className="ls-pending-title" style={{ display: "block" }}>
-                      错题本
-                    </span>
-                    <span className="ls-pending-sub" style={{ display: "block" }}>
-                      {openMistakes > 0 ? "待解决的错题" : "暂时没有待解决错题"}
-                    </span>
-                  </span>
-                  <span className="ls-pending-value">
-                    {openMistakes}
-                  </span>
-                  <IconArrowRight size={15} stroke={1.8} color="var(--ink-3)" />
-                </button>
-
-                <button type="button" className="ls-pending-row" onClick={() => navigate("/review")}>
-                  <span className="ls-soft" data-tone="emerald">
-                    <IconRepeat size={17} stroke={1.9} />
-                  </span>
-                  <span className="ls-pending-label">
-                    <span className="ls-pending-title" style={{ display: "block" }}>
-                      复习计划
-                    </span>
-                    <span className="ls-pending-sub" style={{ display: "block" }}>
-                      {pendingReviews > 0 ? "待复习的内容" : "今天没有待复习任务"}
-                    </span>
-                  </span>
-                  <span className="ls-pending-value">{pendingReviews}</span>
-                  <IconArrowRight size={15} stroke={1.8} color="var(--ink-3)" />
-                </button>
-              </div>
-
-              <hr className="ls-divider" />
-
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                <div className="ls-section-title" style={{ fontSize: 13 }}>
-                  需要多练的知识点
-                </div>
-                {openWeak.length > 0 && (
-                  <span className="ls-chip" data-tone="orange">
-                    {openWeak.length} 个待攻克
-                  </span>
-                )}
-              </div>
-
-              {openWeak.length === 0 ? (
-                <div className="ls-empty" style={{ padding: "14px 8px" }}>
-                  <div className="ls-empty-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <IconCircleCheck size={16} stroke={1.9} color="var(--ok)" />
-                    {handledWeak.length > 0 ? "薄弱点都处理完啦" : "暂时没有薄弱点"}
-                  </div>
-                  <div>
-                    {handledWeak.length > 0
-                      ? `已掌握或忽略 ${handledWeak.length} 个`
-                      : "打卡时可记录还没弄懂的知识点"}
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  {openWeak.slice(0, 4).map((point) => (
-                    <div key={point.id} className="ls-weak-row">
-                      <span className="ls-weak-name">{point.name}</span>
-                      <span className="ls-weak-bar">
-                        <i style={{ width: `${point.level * 20}%` }} />
-                      </span>
-                      <span className="ls-weak-meta">
-                        {point.frequency} 次 · {point.level}/5
-                      </span>
-                      <Tooltip label="已掌握">
-                        <ActionIcon
-                          size={24}
-                          radius={6}
-                          loading={weakBusy === point.id}
-                          aria-label={`标记 ${point.name} 已掌握`}
-                          style={{ color: "var(--ink-3)" }}
-                          onClick={() => void handleWeakStatus(point.id, "resolved")}
-                        >
-                          <IconCheck size={14} stroke={2} />
-                        </ActionIcon>
-                      </Tooltip>
-                      <Tooltip label="忽略">
-                        <ActionIcon
-                          size={24}
-                          radius={6}
-                          disabled={weakBusy === point.id}
-                          aria-label={`忽略 ${point.name}`}
-                          style={{ color: "var(--ink-3)" }}
-                          onClick={() => void handleWeakStatus(point.id, "ignored")}
-                        >
-                          <IconX size={14} stroke={2} />
-                        </ActionIcon>
-                      </Tooltip>
-                    </div>
-                  ))}
-                  {openWeak.length > 4 && (
-                    <div className="ls-muted" style={{ padding: "6px 8px 0" }}>
-                      还有 {openWeak.length - 4} 个薄弱点，处理后会自动出现在这里
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-          </div>
-
-          <details className="study-record" open>
-            <summary>
-              <span>学习记录</span>
-              <dl className="study-totals">
-                <StudyTotal label="连续打卡" value={data.overview.streak} unit="天" />
-                <StudyTotal label="累计学习" value={durationValue} decimals={durationDecimals} unit={durationUnit} />
-                <StudyTotal label="待攻克薄弱点" value={openWeak.length} unit="个" />
-              </dl>
-              <IconArrowRight size={17} aria-hidden />
-            </summary>
-          <div className="ls-study-grid">
-            <section className="ls-card ls-card-pad" style={{ display: "flex", flexDirection: "column" }}>
-              <div className="ls-card-head">
-                <div>
-                  <div className="ls-section-title">学习节奏</div>
-                  <div className="ls-section-sub">
-                    近 14 天合计 {total14} 分钟 · 日均 {Math.round(total14 / 14)} 分钟
-                  </div>
-                </div>
-                <span className="ls-chip">分钟 / 天</span>
-              </div>
-              <div className="ls-bars" style={{ marginTop: "auto" }}>
-                {daily14.map((day, index) => (
-                  <div
-                    key={day.date}
-                    className="ls-bar-col"
-                    title={`${day.date} · ${day.minutes} 分钟${day.checkedIn ? "" : "（未打卡）"}`}
-                  >
-                    <div
-                      className="ls-bar"
-                      data-on={day.minutes > 0}
-                      style={
-                        {
-                          height:
-                            day.minutes > 0
-                              ? `${Math.max(6, Math.round((day.minutes / maxMinutes) * 100))}%`
-                              : "3px",
-                          "--i": index,
-                        } as CSSProperties
-                      }
-                    />
-                    <span className="ls-bar-label">{Number(day.date.slice(8, 10))}</span>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="ls-card ls-card-pad" style={{ display: "flex", flexDirection: "column" }}>
-              <div className="ls-card-head">
-                <div>
-                  <div className="ls-section-title">打卡足迹</div>
-                  <div className="ls-section-sub">
-                    近 12 周打卡 {heatChecked} / {heat.length} 天 · 颜色越深学得越久
-                  </div>
-                </div>
-              </div>
-
-              <div className="ls-heat-wrap">
-                <div className="ls-heat-weekdays" aria-hidden>
-                  {["一", "", "三", "", "五", "", "日"].map((d, i) => (
-                    <span key={i}>{d}</span>
-                  ))}
-                </div>
-                <div className="ls-heat-main">
-                  <div className="ls-heat-months" style={{ position: "relative", width: heatLayout.weeks * 17 }}>
-                    {heatLayout.months.map((m) => (
-                      <span key={`${m.col}-${m.label}`} style={{ position: "absolute", left: m.col * 17 }}>
-                        {m.label}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="ls-heat-grid" role="img" aria-label="近 12 周打卡热力图">
-                    {Array.from({ length: heatLayout.offset }).map((_, i) => (
-                      <span key={`pad-${i}`} />
-                    ))}
-                    {heat.map((day, index) => (
-                      <span
-                        key={day.date}
-                        className="ls-heat-cell"
-                        data-level={heatLevel(day.minutes, day.checkedIn)}
-                        data-today={day.date === todayDate ? "true" : undefined}
-                        title={`${day.date} · ${day.checkedIn ? `${day.minutes} 分钟` : "未打卡"}`}
-                        style={{ "--i": index } as CSSProperties}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="ls-heat-legend" style={{ marginTop: "auto", paddingTop: 10 }}>
-                <span>少</span>
-                <i data-level="0" />
-                <i data-level="1" />
-                <i data-level="2" />
-                <i data-level="3" />
-                <i data-level="4" />
-                <span>多</span>
-                <span style={{ marginLeft: 10 }}>峰值 {heatMax} 分钟</span>
-              </div>
-            </section>
-          </div>
-          </details>
-        </>
-      )}
-    </PageShell>
-  );
+  const weeklyMinutes = useMemo(() => data?.overview.daily.slice(-7).reduce((sum, item) => sum + item.minutes, 0) ?? 0, [data]);
+  const RecommendationIcon = recommendation?.icon ?? IconBook2;
+  const finishTask = async (task: TaskItem) => { setTaskBusy(task.id); try { await completeTask(task.id); notifications.show({ message: "任务已完成，继续保持", color: "green" }); await load(); } catch (error) { notifications.show({ message: error instanceof Error ? error.message : String(error), color: "red" }); } finally { setTaskBusy(null); } };
+  const handleWeakStatus = async (id: string, status: "resolved" | "ignored") => { setWeakBusy(id); try { await updateWeakPointStatus(id, status); notifications.show({ message: status === "resolved" ? "已标记为掌握" : "已忽略该薄弱点", color: "green" }); await load(); } catch (error) { notifications.show({ message: error instanceof Error ? error.message : String(error), color: "red" }); } finally { setWeakBusy(null); } };
+  return <PageShell title={`${greeting(new Date().getHours())}，${displayName}`} description={`${new Date().getMonth() + 1}月${new Date().getDate()}日 · ${WEEKDAYS[new Date().getDay()]} · 把今天最重要的一步先做完`} actions={<ActionIcon variant="default" size={34} radius={8} aria-label="刷新今日学习" onClick={() => void load()}><IconRefresh size={16} stroke={1.8} /></ActionIcon>}>
+    {state.status === "loading" && <div className="today-workbench-loading" aria-busy="true" aria-label="加载今日学习"><SkeletonCard lines={4} /><SkeletonLine w="75%" /><SkeletonLine w="54%" /></div>}
+    {state.status === "error" && <Alert color="red" variant="light" icon={<IconAlertCircle size={17} />} title="今日学习暂时无法加载"><div>{state.message}</div><Button mt="sm" size="xs" variant="light" onClick={() => void load()}>重新加载</Button></Alert>}
+    {data && recommendation && <>
+      <section className={`today-focus today-focus-${recommendation.tone}`}><div className="today-focus-copy"><div className="today-focus-eyebrow">{recommendation.eyebrow}</div><h2>{recommendation.title}</h2><p>{recommendation.reason}</p><Button onClick={() => navigate(recommendation.route)} rightSection={<IconArrowRight size={15} />}>{recommendation.action}</Button></div><div className="today-focus-icon" aria-hidden><RecommendationIcon size={30} stroke={1.55} /></div></section>
+      <section className="today-stats" aria-label="今日进度"><Stat label="今日计划" value={data.today.length} hint={openTodayPlans > 0 ? `还有 ${openTodayPlans} 项待完成` : "已全部完成"} /><Stat label="具体任务" value={`${completedTasks}/${data.tasks.length}`} hint={data.tasks.length > 0 ? "来自今天的任务清单" : "还没有拆分任务"} /><Stat label="待复习" value={dueReviews} hint={dueReviews > 0 ? "到期内容优先处理" : "今天没有到期复习"} /><Stat label="本周学习" value={formatMinutes(weeklyMinutes)} hint={`连续打卡 ${data.overview.streak} 天`} /></section>
+      <div className="today-workbench-grid"><section className="today-panel" aria-labelledby="today-plan-title"><div className="today-panel-head"><div><h2 id="today-plan-title">今天的安排</h2><p>完成后会同步到计划和学习记录</p></div><Button variant="subtle" size="compact-xs" onClick={() => navigate("/checkin")} rightSection={<IconArrowRight size={13} />}>去打卡</Button></div>{data.today.length === 0 && data.tasks.length === 0 ? <div className="today-empty"><IconCalendarCheck size={20} /><span>今天还没有安排，先创建一个学习计划。</span><Button size="xs" variant="light" onClick={() => navigate("/plans")}>创建计划</Button></div> : <div className="today-list">{data.today.map((item) => { const done = item.checkedIn && item.status === "completed"; return <button key={item.planId} type="button" className="today-list-row" onClick={() => navigate("/checkin")}><span className="today-list-icon" data-done={done}><IconCheck size={14} stroke={2.7} /></span><span className="today-list-main"><b>{item.planName}</b><small>{item.dailyTasks ? <MathText inline content={item.dailyTasks} /> : "完成今天的学习后记录进度"}</small></span><span className="today-list-state" data-done={done}>{done ? `${item.studyDuration} 分钟` : "去打卡"}</span></button>; })}{data.tasks.map((task) => <div key={task.id} className="today-list-row today-task-row"><button type="button" className="today-list-icon" data-done={task.completed} aria-label={task.completed ? "已完成" : `完成 ${task.title}`} disabled={task.completed || taskBusy === task.id} onClick={() => void finishTask(task)}><IconCheck size={14} stroke={2.7} /></button><span className="today-list-main"><b>{task.title}</b><small>{task.description || "今日具体任务"}</small></span><span className="today-list-state" data-done={task.completed}>{task.completed ? "已完成" : "待完成"}</span></div>)}</div>}</section>
+        <section className="today-panel" aria-labelledby="today-review-title"><div className="today-panel-head"><div><h2 id="today-review-title">到期复习</h2><p>按间隔重复安排的内容</p></div><IconRepeat size={18} color="var(--brand)" /></div>{data.reviews.length === 0 ? <div className="today-empty"><IconCircleCheck size={20} /><span>今天没有待复习内容。</span></div> : <div className="today-review-list">{data.reviews.slice(0, 4).map((item) => <button key={item.id} type="button" className="today-review-row" onClick={() => navigate("/review")}><span className="today-review-date" data-overdue={item.reviewDate < date}>{relativeReviewDate(item.reviewDate, date)}</span><span><b>{item.title}</b><small>{item.weakPoints || item.content}</small></span><IconArrowRight size={15} /></button>)}{data.reviews.length > 4 && <Button variant="subtle" size="compact-xs" onClick={() => navigate("/review")}>查看全部 {data.reviews.length} 条</Button>}</div>}</section></div>
+      <section className="today-feedback" id="weak-points" aria-labelledby="today-feedback-title"><div className="today-panel-head"><div><h2 id="today-feedback-title">学习反馈</h2><p>把今天遇到的困难留给下一次学习</p></div><Button variant="subtle" size="compact-xs" onClick={() => navigate("/mistakes")} rightSection={<IconArrowRight size={13} />}>打开错题本</Button></div><div className="today-feedback-grid"><div className="today-feedback-block"><div className="today-feedback-label"><IconTargetArrow size={15} />待攻克薄弱点 <span>{openWeak.length}</span></div>{openWeak.length === 0 ? <div className="today-empty compact"><IconCircleCheck size={18} /><span>暂时没有待处理的薄弱点</span></div> : openWeak.slice(0, 3).map((point) => <div className="today-weak-row" key={point.id}><div><b>{point.name}</b><small>{point.frequency} 次出现 · 难度 {point.level}/5</small></div><button type="button" aria-label={`标记 ${point.name} 已掌握`} disabled={weakBusy === point.id} onClick={() => void handleWeakStatus(point.id, "resolved")}><IconCheck size={14} /></button></div>)}</div><div className="today-feedback-block today-feedback-note"><div className="today-feedback-label"><IconClock size={15} />学习节奏</div><strong>{formatMinutes(data.overview.totals.totalMinutes)}</strong><p>累计学习 · 最近 30 天</p><Progress value={Math.min(100, (weeklyMinutes / 420) * 100)} size={6} /><small>本周 {formatMinutes(weeklyMinutes)}，按自己的节奏持续即可。</small></div></div></section>
+      <div className="today-quick-links"><button type="button" onClick={() => navigate("/")}><IconMessageCircle size={16} />向资料提问</button><button type="button" onClick={() => navigate("/mistakes")}><IconBook2 size={16} />整理错题</button><button type="button" onClick={() => navigate("/checkin")}><IconClock size={16} />开始专注</button></div>
+    </>}
+  </PageShell>;
 }
