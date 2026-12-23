@@ -13,7 +13,7 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
-    version: "1.0.11",
+    version: "1.0.12",
     date: "2026-12-23",
     title: "数据安全与同步修复",
     summary: "修复恢复备份丢失游客会话、超大会话阻塞同步、导入期间切换模型导致向量错标等问题，并加固打卡、启动器与聊天取消逻辑。",
