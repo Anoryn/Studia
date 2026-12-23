@@ -13,6 +13,18 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.15",
+    date: "2026-12-23",
+    title: "今日工作台与按模块数据归档",
+    summary: "学习空间改版为今日工作台，数据备份改为按模块勾选导出与导入。",
+    highlights: [
+      "学习空间改版为「今日工作台」：今日进度、今天的安排与学习反馈集中呈现，可直接勾选任务、标记薄弱点已掌握",
+      "数据与备份改为按模块勾选导出/导入，导出位置自选，不再自动备份",
+      "问答页输入区更简洁，空会话时输入框位于页面底部",
+      "修复 AI 助手知识点输入框无效、清屏按钮不生效等问题",
+    ],
+  },
+  {
     version: "1.0.14",
     date: "2026-12-23",
     title: "论文写作与问答体验优化",
