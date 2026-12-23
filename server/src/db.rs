@@ -433,21 +433,19 @@ impl Db {
         self.path.as_ref().map(|path| backup_dir_for(path))
     }
 
-    /// 立即生成一份手动备份 `manual-YYYYMMDD-HHMMSS.db`（只保留最近 `MANUAL_BACKUP_KEEP` 份）。
+    /// 立即生成一份手动备份 `manual-YYYYMMDD-HHMMSS.mmm.db`（毫秒时间戳，避免同一秒连续备份覆盖；只保留最近 `MANUAL_BACKUP_KEEP` 份）。
     pub fn backup_now(&self) -> anyhow::Result<BackupEntry> {
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("内存数据库不支持备份"))?;
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let dest = backup_dir_for(path).join(format!("manual-{stamp}.db"));
-        {
+        let dest = {
             let guard = self
                 .conn
                 .lock()
                 .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
-            vacuum_into(&guard, &dest)?;
-        }
+            backup_to(path, &guard, "manual")?
+        };
         if let Some(dir) = dest.parent() {
             let _ = prune_backups(dir, "manual-", MANUAL_BACKUP_KEEP);
         }
@@ -1179,6 +1177,26 @@ mod tests {
             .unwrap();
         assert_eq!(check, "ok", "快照文件必须是完整可读的 SQLite 库");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_backup_uses_millisecond_stamp_and_does_not_overwrite() {
+        let dir = crate::test_util::TestDir::new("backup_manual_ms");
+        let db_path = dir.join("studia.db");
+        let db = Db::open(db_path.to_str().unwrap()).expect("open file db");
+        let first = db.backup_now().expect("first backup");
+        let second = db.backup_now().expect("second backup");
+        assert_ne!(first.name, second.name, "同一秒连续备份不得互相覆盖");
+        for entry in [&first, &second] {
+            let stamp = entry.name.trim_end_matches(".db").trim_start_matches("manual-");
+            assert_eq!(stamp.len(), 19, "时间戳应含毫秒：{stamp}");
+            let (sec, ms) = stamp.rsplit_once('.').expect("millisecond part");
+            assert_eq!(sec.len(), 15);
+            assert_eq!(ms.len(), 3);
+            assert!(ms.chars().all(|c| c.is_ascii_digit()));
+            assert!(db.backups_dir().unwrap().join(&entry.name).is_file());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

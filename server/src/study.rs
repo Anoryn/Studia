@@ -104,7 +104,9 @@ fn plan_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 const PLAN_SELECT: &str = "SELECT p.id, p.name, p.start_date, p.end_date, p.daily_tasks, p.knowledge_tags, p.status, p.created_at, p.updated_at,
-    (SELECT COUNT(*) FROM checkin_records c WHERE c.plan_id = p.id AND c.user_id = p.user_id AND c.status = 'completed' AND c.deleted_at IS NULL) AS done
+    (SELECT COUNT(*) FROM checkin_records c
+     WHERE c.plan_id = p.id AND c.user_id = p.user_id AND c.status = 'completed' AND c.deleted_at IS NULL
+       AND c.date >= p.start_date AND c.date <= p.end_date) AS done
     FROM study_plans p";
 
 fn fetch_plan(conn: &Connection, user_id: &str, id: &str) -> rusqlite::Result<Option<Value>> {
@@ -876,7 +878,8 @@ async fn dashboard(
             )?;
             let completed_today: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM checkin_records c JOIN study_plans p ON p.id = c.plan_id
-                 WHERE c.user_id = ?1 AND c.date = ?2 AND c.status = 'completed' AND c.deleted_at IS NULL AND p.deleted_at IS NULL",
+                 WHERE c.user_id = ?1 AND c.date = ?2 AND c.status = 'completed' AND c.deleted_at IS NULL AND p.deleted_at IS NULL
+                   AND p.start_date <= ?2 AND p.end_date >= ?2",
                 params![user_id, today],
                 |row| row.get(0),
             )?;
@@ -916,10 +919,11 @@ async fn progress(
             let theoretical = (elapsed_days as f64 / total_days as f64 * 100.0).min(100.0);
 
             let mut stmt = conn.prepare(
-                "SELECT date, status, study_duration FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2 AND deleted_at IS NULL",
+                "SELECT date, status, study_duration FROM checkin_records
+                 WHERE user_id = ?1 AND plan_id = ?2 AND deleted_at IS NULL AND date >= ?3 AND date <= ?4",
             )?;
             let mut map = std::collections::HashMap::<String, (String, i64)>::new();
-            let rows = stmt.query_map(params![user_id, plan_id], |row| {
+            let rows = stmt.query_map(params![user_id, plan_id, start_date, end_date], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
             })?;
             for row in rows {
@@ -1044,7 +1048,8 @@ async fn data_overview(
             })
             .collect();
 
-        // 连续打卡天数（今天没打卡则从昨天往前数）
+        // 连续打卡天数（今天没打卡则从昨天往前数）；总览是用户级跨计划统计，
+        // 历史打卡记录保留，因此不按单个计划的起止日期裁剪（与计划列表/进度口径不同）。
         let mut all_dates = std::collections::HashSet::<String>::new();
         {
             let mut stmt = conn.prepare(
@@ -1153,7 +1158,9 @@ async fn overdue(
         .with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT p.id, p.name, p.end_date,
-                    (SELECT MAX(c.date) FROM checkin_records c WHERE c.plan_id = p.id AND c.user_id = p.user_id AND c.deleted_at IS NULL)
+                    (SELECT MAX(c.date) FROM checkin_records c
+                     WHERE c.plan_id = p.id AND c.user_id = p.user_id AND c.deleted_at IS NULL
+                       AND c.date >= p.start_date AND c.date <= p.end_date)
              FROM study_plans p
              WHERE p.user_id = ?1 AND p.status = 'in_progress' AND p.deleted_at IS NULL AND p.end_date < ?2
              ORDER BY p.end_date ASC",
@@ -1693,5 +1700,143 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(bad_status, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn shortening_plan_dates_filters_progress_without_deleting_history() {
+        let state = test_state();
+        let auth = test_auth_user();
+        let today = db::today_str();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let two_days_ago = (chrono::Local::now() - chrono::Duration::days(2))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let Json(plan) = create_plan(
+            auth.clone(),
+            State(state.clone()),
+            Json(plan_req("周期调整", &two_days_ago, &today)),
+        )
+        .await
+        .expect("create plan");
+        let plan_id = plan["id"].as_str().unwrap().to_string();
+        for (index, date) in [&two_days_ago, &yesterday, &today].iter().enumerate() {
+            state
+                .db
+                .with(|conn| {
+                    conn.execute(
+                        "INSERT INTO checkin_records
+                         (id, user_id, plan_id, status, study_duration, date, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'completed', 60, ?4, '2026-01-01', '2026-01-01')",
+                        params![format!("c-{index}"), auth.id, plan_id, date],
+                    )
+                })
+                .expect("insert checkin");
+        }
+
+        let Json(before) = progress(
+            auth.clone(),
+            State(state.clone()),
+            Path(plan_id.clone()),
+        )
+        .await
+        .expect("progress before");
+        assert_eq!(before["completedDays"], 3);
+        assert_eq!(before["actualProgress"], 100.0);
+
+        // 缩短为「今天一天」：计划列表与进度统计只计当前范围内的打卡。
+        update_plan(
+            auth.clone(),
+            State(state.clone()),
+            Path(plan_id.clone()),
+            Json(UpdatePlanRequest {
+                name: None,
+                start_date: Some(today.clone()),
+                end_date: Some(today.clone()),
+                daily_tasks: None,
+                knowledge_tags: None,
+            }),
+        )
+        .await
+        .expect("shorten plan");
+
+        let Json(updated_plan) = get_plan(auth.clone(), State(state.clone()), Path(plan_id.clone()))
+            .await
+            .expect("get plan");
+        assert_eq!(updated_plan["completedDays"], 1, "计划列表应只统计当前周期内打卡");
+        let Json(list) = list_plans(
+            auth.clone(),
+            State(state.clone()),
+            Query(PlanListQuery { status: None }),
+        )
+        .await
+        .expect("list plans");
+        assert_eq!(list["items"][0]["completedDays"], 1);
+
+        let Json(after) = progress(
+            auth.clone(),
+            State(state.clone()),
+            Path(plan_id.clone()),
+        )
+        .await
+        .expect("progress after");
+        assert_eq!(after["totalDays"], 1);
+        assert_eq!(after["completedDays"], 1);
+        assert_eq!(after["actualProgress"], 100.0);
+        assert_eq!(after["dailyData"].as_array().unwrap().len(), 1);
+        assert_eq!(after["dailyData"][0]["date"], today);
+
+        // 历史打卡记录本身不删除，仍可在打卡历史中查看。
+        let raw_count: i64 = state
+            .db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM checkin_records WHERE user_id = ?1 AND plan_id = ?2",
+                    params![auth.id, plan_id],
+                    |row| row.get(0),
+                )
+            })
+            .expect("count checkins");
+        assert_eq!(raw_count, 3);
+        let Json(history) = checkin_history(
+            auth.clone(),
+            State(state.clone()),
+            Query(CheckinHistoryQuery {
+                start_date: None,
+                end_date: None,
+                limit: None,
+                offset: None,
+            }),
+        )
+        .await
+        .expect("checkin history");
+        assert_eq!(history["total"], 3);
+
+        // 把计划结束日改到昨天：今天的打卡不计入看板与逾期计划的最近打卡日。
+        update_plan(
+            auth.clone(),
+            State(state.clone()),
+            Path(plan_id.clone()),
+            Json(UpdatePlanRequest {
+                name: None,
+                start_date: Some(two_days_ago.clone()),
+                end_date: Some(yesterday.clone()),
+                daily_tasks: None,
+                knowledge_tags: None,
+            }),
+        )
+        .await
+        .expect("end plan yesterday");
+        let Json(board) = dashboard(auth.clone(), State(state.clone()))
+            .await
+            .expect("dashboard");
+        assert_eq!(board["completedToday"], 0);
+        assert_eq!(board["todoToday"], 0);
+        let Json(overdue_list) = overdue(auth.clone(), State(state.clone()))
+            .await
+            .expect("overdue");
+        assert_eq!(overdue_list["items"][0]["lastCheckinDate"], yesterday);
     }
 }
