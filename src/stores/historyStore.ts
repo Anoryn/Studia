@@ -1,7 +1,7 @@
 import { LazyStore } from "@tauri-apps/plugin-store";
 import { notifications } from "@mantine/notifications";
 import { create } from "zustand";
-import { getAuthToken } from "../lib/http";
+import { ApiError, getAuthToken } from "../lib/http";
 import {
   deleteServerSession,
   listServerSessions,
@@ -167,6 +167,11 @@ const pendingUpserts = new Set<string>();
 const pendingDeletes = new Set<string>();
 /** 本地已删除、但服务端可能还没删掉的会话 id（持久化到当前分区，用于离线删除/失败重试）。 */
 let deletedIds = new Set<string>();
+/**
+ * 服务端按 4 MiB 上限拒绝的会话快照：key = 会话 id，value = 被拒时的 updatedAt。
+ * 快照未变化前跳过重试、不重新入队；updatedAt / 内容变化后才允许再次上传。
+ */
+const oversizedSessions = new Map<string, number>();
 let serverSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let serverSyncing = false;
@@ -205,6 +210,37 @@ function isSyncable(session: Session): boolean {
   return session.messages.length > 0;
 }
 
+/** 判断是否为「会话超出 4 MiB 上限」的服务端拒绝（400 + 固定错误文案）。 */
+function isSessionTooLargeError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 400 &&
+    (error.message.includes("会话数据过大") || error.message.includes("4 MiB"))
+  );
+}
+
+/** 记录被拒会话快照；之后内容变化（updatedAt 推进）才会解除跳过。 */
+function markOversized(session: Session): void {
+  oversizedSessions.set(session.id, session.updatedAt);
+}
+
+/** 被拒后快照未变化：跳过本轮，避免超大会话堵在队首反复重试。 */
+function isOversizedSnapshotUnchanged(session: Session): boolean {
+  const rejectedAt = oversizedSessions.get(session.id);
+  return rejectedAt !== undefined && rejectedAt === session.updatedAt;
+}
+
+/** 超大会话被拒时的点名提示：明确标题与上限，说明其他会话继续同步、修改后自动重试。 */
+function notifySessionTooLarge(session: Session): void {
+  notifications.show({
+    id: `studia-history-session-too-large-${session.id}`,
+    title: "会话超出大小上限",
+    message: `会话「${session.title || "未命名会话"}」已超过 4 MiB 上限，本次未能同步；其他会话会继续同步，修改该会话后会自动重试。`,
+    color: "orange",
+    autoClose: 10000,
+  });
+}
+
 function clearScheduledSync(): void {
   if (serverSyncTimer !== null) {
     clearTimeout(serverSyncTimer);
@@ -229,6 +265,8 @@ function invalidateAsyncWork(): void {
     saveTimer = null;
   }
   clearScheduledSync();
+  // 切换账号 / 恢复备份 / 注销后，旧账号的过大标记一并作废。
+  oversizedSessions.clear();
 }
 
 function rememberDeleted(id: string): void {
@@ -307,6 +345,8 @@ async function flushServerSync(): Promise<void> {
       if (deletedIds.has(id)) continue;
       const session = sessions.find((item) => item.id === id);
       if (!session || !isSyncable(session)) continue;
+      // 上次因超 4 MiB 被拒且快照未变化：跳过，不重新入队，等内容变更后再重试。
+      if (isOversizedSnapshotUnchanged(session)) continue;
       try {
         await putServerSession({
           id: session.id,
@@ -315,8 +355,17 @@ async function flushServerSync(): Promise<void> {
           updatedAt: session.updatedAt,
           data: JSON.stringify(session),
         });
-      } catch {
-        // 失败项与尚未处理的项全部重新入队，不能只放回失败的那一条。
+        oversizedSessions.delete(id);
+      } catch (error) {
+        if (isSessionTooLargeError(error)) {
+          // 单条过大不阻塞队列：记录快照、点名提示，继续上传其余会话。
+          if (stillCurrent()) {
+            markOversized(session);
+            notifySessionTooLarge(session);
+          }
+          continue;
+        }
+        // 其他失败：失败项与尚未处理的项全部重新入队，不能只放回失败的那一条。
         if (stillCurrent()) {
           for (let j = i; j < upserts.length; j += 1) {
             if (!deletedIds.has(upserts[j])) pendingUpserts.add(upserts[j]);
@@ -446,6 +495,8 @@ async function runSyncSessionsWithServer(): Promise<void> {
   }
   for (const session of localSessions) {
     if (blocked.has(session.id) || !isSyncable(session)) continue;
+    // 上次被拒且快照未变化的会话本轮不上传，等内容变更后再重试。
+    if (isOversizedSnapshotUnchanged(session)) continue;
     const remote = serverById.get(session.id);
     if (!remote || session.updatedAt > remote.updatedAt) push.push(session);
   }
@@ -495,6 +546,7 @@ async function runSyncSessionsWithServer(): Promise<void> {
       .getState()
       .sessions.find((item) => item.id === session.id);
     if (!latest || !isSyncable(latest) || deletedIds.has(latest.id)) continue;
+    if (isOversizedSnapshotUnchanged(latest)) continue;
     try {
       await putServerSession({
         id: latest.id,
@@ -503,7 +555,15 @@ async function runSyncSessionsWithServer(): Promise<void> {
         updatedAt: latest.updatedAt,
         data: JSON.stringify(latest),
       });
-    } catch {
+      oversizedSessions.delete(latest.id);
+    } catch (error) {
+      if (isSessionTooLargeError(error)) {
+        if (stillCurrent()) {
+          markOversized(latest);
+          notifySessionTooLarge(latest);
+        }
+        continue;
+      }
       if (stillCurrent()) notifySyncFailure("上传会话失败");
       break;
     }
@@ -582,15 +642,18 @@ export async function clearUserHistory(userId: string): Promise<void> {
  * 数据库从快照恢复成功后调用（刷新页面前）：
  * 清空本机所有账号分区的会话副本与墓碑，并锁定写入，避免旧的本地记录在恢复后的首次同步里
  * 以「updatedAt 更新 / 服务端不存在」的方式重新上传、覆盖恢复结果。刷新后首个同步只从服务端拉取。
+ * 游客分区（scope=null）从不入 SQLite，备份与自动快照都无法恢复，因此磁盘 key 与内存态完整保留。
  */
 export async function resetLocalHistoryForRestore(): Promise<void> {
   historyLocked = true;
   invalidateAsyncWork();
 
-  const scopes = new Set<string | null>([null, activeScope, ...readKnownScopes()]);
-  for (const scope of scopes) {
+  // 只清理账号分区（带 :userId 后缀）；游客分区的 sessions / currentSessionId / 删除墓碑原样保留。
+  const accountScopes = new Set<string>(
+    [...(activeScope !== null ? [activeScope] : [])].concat(readKnownScopes()),
+  );
+  for (const scope of accountScopes) {
     const keys = scopeKeys(scope);
-    deletedIds = new Set<string>();
     if (storageDisabled) continue;
     try {
       await store.set(keys.sessions, []);
@@ -607,6 +670,11 @@ export async function resetLocalHistoryForRestore(): Promise<void> {
       // 忽略落盘失败。
     }
   }
+
+  if (activeScope === null) {
+    // 游客分区：保留内存态与本地墓碑，不覆盖、不清理。
+    return;
+  }
   deletedIds = new Set<string>();
   const fresh = newSession();
   useHistoryStore.setState({
@@ -614,20 +682,6 @@ export async function resetLocalHistoryForRestore(): Promise<void> {
     currentSessionId: fresh.id,
     hydrated: true,
   });
-}
-
-/** 仅测试用：重置模块级状态（分区、代次、锁定）。 */
-export function __resetHistoryStoreForTests(): void {
-  activeScope = null;
-  scopeEpoch = 0;
-  historyLocked = false;
-  storageDisabled = typeof window === "undefined";
-  if (saveTimer !== null) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  clearScheduledSync();
-  deletedIds = new Set<string>();
 }
 
 interface HistoryState {
@@ -741,6 +795,7 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
       // 离线 / 游客也记录删除墓碑，避免重新登录时已删除会话从服务端“复活”。
       rememberDeleted(id);
       pendingUpserts.delete(id);
+      oversizedSessions.delete(id);
       queueServerSync(undefined, id);
       if (kept.length === 0) {
         const fresh = newSession();

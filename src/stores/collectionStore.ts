@@ -60,11 +60,6 @@ export const useCollectionStore = create<CollectionState>((set, get) => ({
   },
 }));
 
-/** 具体集合 id；「全部集合」时返回 `undefined`（调用方据此不传 `collection_id`）。 */
-export function selectedCollectionParam(state: CollectionState): string | undefined {
-  return state.selectedId === ALL_COLLECTIONS ? undefined : state.selectedId;
-}
-
 /** 当前选择对应的集合对象；「全部集合」或尚未加载到 → `undefined`。 */
 export function findSelectedCollection(
   collections: CollectionInfo[],

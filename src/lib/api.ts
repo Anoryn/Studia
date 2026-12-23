@@ -54,71 +54,56 @@ export interface QueryHistoryItem {
   content: string;
 }
 
-/** 流式问答；collectionId 省略 = 全库检索，传值 = 限定该集合。image = 随问题发送的图片 Data URL，history = 此前对话轮次。 */
-export function queryStream(
-  query: string,
-  topK: number,
-  handlers: QueryStreamHandlers,
-  collectionId?: string,
-  image?: string,
-  history?: QueryHistoryItem[],
-): QueryStreamHandle {
+/** 共享 SSE 流标记：收到 done/error 帧时由调用方标记，避免结尾兜底再报错。 */
+interface SseStreamMarkers {
+  markSettled: () => void;
+}
+
+interface SseStreamOptions {
+  url: string;
+  body: unknown;
+  /** 单帧分发；帧内 JSON 解析等异常由共享读取器统一兜底为「响应解析失败」。 */
+  onEvent: (event: string | undefined, data: string, markers: SseStreamMarkers) => void;
+  /** 失败回调（已通过 aborted/settled 守卫，只触发一次）。 */
+  onError: (message: string) => void;
+}
+
+interface SseStreamHandle {
+  abort: () => void;
+}
+
+/**
+ * 共享 SSE 响应读取：fetch → 非 2xx/无 body 读取错误详情 → eventsource-parser 解析
+ * → reader 循环 → 未收到 done 的中断兜底。各接口的事件分发仍留在调用方。
+ */
+function createSseStream(options: SseStreamOptions): SseStreamHandle {
   const controller = new AbortController();
   let aborted = false;
   let settled = false;
-  let tokenCount = 0;
 
   const fail = (message: string) => {
     if (aborted || settled) return;
     settled = true;
-    handlers.onError?.(message, { beforeFirstToken: tokenCount === 0 });
+    options.onError(message);
   };
 
-  const dispatch = (name: string | undefined, data: string) => {
-    switch (name) {
-      case "trace":
-        handlers.onTrace?.(JSON.parse(data) as TraceEvent);
-        break;
-      case "citations":
-        handlers.onCitations?.(JSON.parse(data) as Citation[]);
-        break;
-      case "token":
-        // 先计数再分发：即使下游 handler 抛错，这个 token 也算「收到过」。
-        tokenCount += 1;
-        handlers.onToken?.((JSON.parse(data) as { text: string }).text);
-        break;
-      case "done":
-        settled = true;
-        handlers.onDone?.(JSON.parse(data) as DoneEvent);
-        break;
-      case "error":
-        settled = true;
-        handlers.onError?.((JSON.parse(data) as { message: string }).message, {
-          beforeFirstToken: tokenCount === 0,
-        });
-        break;
-      default:
-        break;
-    }
+  const markers: SseStreamMarkers = {
+    markSettled: () => {
+      settled = true;
+    },
   };
 
   const run = async () => {
     let response: Response;
     try {
-      response = await fetch(`${API_BASE}/api/query/stream`, {
+      response = await fetch(options.url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
           ...authHeaders(),
         },
-        body: JSON.stringify({
-          query,
-          top_k: topK,
-          ...(collectionId === undefined ? {} : { collection_id: collectionId }),
-          ...(image === undefined ? {} : { image }),
-          ...(history && history.length > 0 ? { history } : {}),
-        }),
+        body: JSON.stringify(options.body),
         signal: controller.signal,
       });
     } catch (error) {
@@ -129,16 +114,14 @@ export function queryStream(
     if (!response.ok || !response.body) {
       // 参数校验失败（例如空 query）走的是普通 HTTP 错误，不是 SSE。
       const detail = await response.text().catch(() => "");
-      fail(
-        `HTTP ${response.status}${detail ? ` · ${detail.slice(0, 200)}` : ""}`,
-      );
+      fail(`HTTP ${response.status}${detail ? ` · ${detail.slice(0, 200)}` : ""}`);
       return;
     }
 
     const parser = createParser({
       onEvent(event) {
         try {
-          dispatch(event.event, event.data);
+          options.onEvent(event.event, event.data, markers);
         } catch (error) {
           // 单帧 JSON 坏了不该中断整个流，但要让用户知道。
           fail(`响应解析失败：${describeError(error)}`);
@@ -148,7 +131,6 @@ export function queryStream(
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -174,6 +156,67 @@ export function queryStream(
       controller.abort();
     },
   };
+}
+
+/** 流式问答；collectionId 省略 = 全库检索，传值 = 限定该集合。image = 随问题发送的图片 Data URL，history = 此前对话轮次。 */
+export function queryStream(
+  query: string,
+  topK: number,
+  handlers: QueryStreamHandlers,
+  collectionId?: string,
+  image?: string,
+  history?: QueryHistoryItem[],
+): QueryStreamHandle {
+  let tokenCount = 0;
+
+  const dispatch = (
+    name: string | undefined,
+    data: string,
+    markers: SseStreamMarkers,
+  ) => {
+    switch (name) {
+      case "trace":
+        handlers.onTrace?.(JSON.parse(data) as TraceEvent);
+        break;
+      case "citations":
+        handlers.onCitations?.(JSON.parse(data) as Citation[]);
+        break;
+      case "token":
+        // 先计数再分发：即使下游 handler 抛错，这个 token 也算「收到过」。
+        tokenCount += 1;
+        handlers.onToken?.((JSON.parse(data) as { text: string }).text);
+        break;
+      case "done":
+        markers.markSettled();
+        handlers.onDone?.(JSON.parse(data) as DoneEvent);
+        break;
+      case "error":
+        markers.markSettled();
+        handlers.onError?.((JSON.parse(data) as { message: string }).message, {
+          beforeFirstToken: tokenCount === 0,
+        });
+        break;
+      default:
+        break;
+    }
+  };
+
+  const stream = createSseStream({
+    url: `${API_BASE}/api/query/stream`,
+    body: {
+      query,
+      top_k: topK,
+      ...(collectionId === undefined ? {} : { collection_id: collectionId }),
+      ...(image === undefined ? {} : { image }),
+      ...(history && history.length > 0 ? { history } : {}),
+    },
+    onEvent: dispatch,
+    onError: (message) => {
+      handlers.onError?.(message, { beforeFirstToken: tokenCount === 0 });
+    },
+  });
+
+  return { abort: stream.abort };
 }
 
 // ---- AI 答疑流式（SSE）：citations → token* → done / error ----
@@ -217,17 +260,11 @@ export function aiChatStream(
   knowledgePoint: string | undefined,
   handlers: AiChatStreamHandlers,
 ): AiChatStreamHandle {
-  const controller = new AbortController();
-  let aborted = false;
-  let settled = false;
-
-  const fail = (message: string) => {
-    if (aborted || settled) return;
-    settled = true;
-    handlers.onError?.(message);
-  };
-
-  const dispatch = (name: string | undefined, data: string) => {
+  const dispatch = (
+    name: string | undefined,
+    data: string,
+    markers: SseStreamMarkers,
+  ) => {
     switch (name) {
       case "citations":
         handlers.onCitations?.(JSON.parse(data) as AiChatStreamCitation[]);
@@ -236,7 +273,7 @@ export function aiChatStream(
         handlers.onToken?.((JSON.parse(data) as { text: string }).text);
         break;
       case "done":
-        settled = true;
+        markers.markSettled();
         handlers.onDone?.(
           JSON.parse(data) as {
             user: AiChatStreamItem;
@@ -246,7 +283,7 @@ export function aiChatStream(
         );
         break;
       case "error":
-        settled = true;
+        markers.markSettled();
         handlers.onError?.((JSON.parse(data) as { message: string }).message);
         break;
       default:
@@ -254,69 +291,16 @@ export function aiChatStream(
     }
   };
 
-  const run = async () => {
-    let response: Response;
-    try {
-      response = await fetch(`${API_BASE}/api/ai/chat/stream`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          ...authHeaders(),
-        },
-        body: JSON.stringify({
-          content,
-          knowledgePoint: knowledgePoint || undefined,
-        }),
-        signal: controller.signal,
-      });
-    } catch (error) {
-      fail(describeError(error));
-      return;
-    }
-
-    if (!response.ok || !response.body) {
-      const detail = await response.text().catch(() => "");
-      fail(`HTTP ${response.status}${detail ? ` · ${detail.slice(0, 200)}` : ""}`);
-      return;
-    }
-
-    const parser = createParser({
-      onEvent(event) {
-        try {
-          dispatch(event.event, event.data);
-        } catch (error) {
-          // 单帧 JSON 坏了不该中断整个流，但要让用户知道。
-          fail(`响应解析失败：${describeError(error)}`);
-        }
-      },
-    });
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        parser.feed(decoder.decode(value, { stream: true }));
-      }
-    } catch (error) {
-      fail(describeError(error));
-      return;
-    }
-    fail("连接中断：未收到 done 事件");
-  };
-
-  void run();
-
-  return {
-    abort: () => {
-      if (aborted) return;
-      aborted = true;
-      settled = true;
-      controller.abort();
+  const stream = createSseStream({
+    url: `${API_BASE}/api/ai/chat/stream`,
+    body: { content, knowledgePoint: knowledgePoint || undefined },
+    onEvent: dispatch,
+    onError: (message) => {
+      handlers.onError?.(message);
     },
-  };
+  });
+
+  return { abort: stream.abort };
 }
 
 export interface ChunkDetail {
