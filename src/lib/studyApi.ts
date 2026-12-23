@@ -254,19 +254,25 @@ export function deleteServerSession(id: string): Promise<{ message: string }> {
   return request(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-// ---- 数据备份恢复 / 导出 ----
+// ---- 数据归档 ----
 
-export function restoreBackup(input: { name?: string; path?: string }): Promise<{ message: string; restored: string }> {
-  return request("/api/data/backups/restore", {
+export function exportDataArchive(
+  modules: string[],
+  targetPath: string,
+): Promise<{ message: string; path: string; modules: string[] }> {
+  return request("/api/data/archive", {
     method: "POST",
-    body: JSON.stringify(input),
+    body: JSON.stringify({ mode: "export", modules, targetPath }),
   });
 }
 
-export function exportBackup(name: string, targetPath: string): Promise<{ message: string; path: string }> {
-  return request("/api/data/backups/export", {
+export function importDataArchive(
+  modules: string[],
+  sourcePath: string,
+): Promise<{ message: string; modules: string[]; needsReindex: boolean }> {
+  return request("/api/data/archive", {
     method: "POST",
-    body: JSON.stringify({ name, targetPath }),
+    body: JSON.stringify({ mode: "import", modules, sourcePath }),
   });
 }
 

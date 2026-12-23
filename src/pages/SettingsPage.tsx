@@ -1,6 +1,7 @@
 import {
   Alert,
   Button,
+  Checkbox,
   Modal,
   NumberInput,
   PasswordInput,
@@ -19,7 +20,6 @@ import {
   IconInfoCircle,
   IconMoon,
   IconRefresh,
-  IconRestore,
   IconSparkles,
   IconSun,
   IconTrash,
@@ -32,18 +32,17 @@ import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
 import { SkeletonCard } from "../components/Skeleton";
 import UpdateDialog from "../components/UpdateDialog";
-import { getSettings, updateSettings, type SettingsView } from "../lib/api";
+import { getSettings, reindexKnowledgeBase, updateSettings, type SettingsView } from "../lib/api";
 import {
   deleteAccount,
-  exportBackup,
+  exportDataArchive,
   getAutostart,
-  restoreBackup,
+  importDataArchive,
   setAutostart,
   updateProfile,
 } from "../lib/studyApi";
 import { ACCENT_OPTIONS, useAccentStore } from "../lib/accent";
 import { UPDATE_ANNOUNCEMENTS } from "../lib/changelog";
-import { request } from "../lib/http";
 import { useAuthStore } from "../stores/authStore";
 import { selectTopK, useSettingsStore } from "../stores/settingsStore";
 import { TOP_K_MAX, TOP_K_MIN } from "../types/settings";
@@ -53,15 +52,18 @@ type TabKey = "general" | "data" | "account" | "about";
 
 const SAVED_NOTIFICATION_ID = "settings-saved";
 
-/** 把内部备份文件名转成用户能看懂的类型，不在界面暴露文件名和目录结构。 */
-function backupLabel(name: string): string {
-  if (name.startsWith("manual-")) return "手动备份";
-  if (name.startsWith("studia-week-")) return "每周自动备份";
-  if (/^studia-\d{8}\.db$/.test(name)) return "每日自动备份";
-  if (name.startsWith("pre-migrate-")) return "版本升级前备份";
-  if (name.startsWith("pre-restore-")) return "恢复前自动备份";
-  return "数据库备份";
-}
+const ARCHIVE_MODULES = [
+  { key: "documents", label: "知识库文档与切片", description: "上传的文档、解析内容与向量切片" },
+  { key: "plans", label: "学习计划", description: "学习计划、任务、打卡与薄弱点" },
+  { key: "mistakes", label: "错题与复习", description: "错题与复习记录" },
+  { key: "messages", label: "消息与提醒", description: "消息与提醒" },
+  { key: "ai", label: "AI 记录", description: "AI 答疑与诊断历史" },
+  {
+    key: "settings",
+    label: "应用设置",
+    description: "含模型配置与 API Key 等敏感配置，请妥善保管归档文件",
+  },
+] as const;
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -152,15 +154,6 @@ export default function SettingsPage() {
   const [version, setVersion] = useState<string | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
 
-  interface BackupItem {
-    name: string;
-    size_bytes: number;
-    modified: string;
-  }
-  const [backups, setBackups] = useState<BackupItem[]>([]);
-  const [showAllBackups, setShowAllBackups] = useState(false);
-  const [backupLoading, setBackupLoading] = useState(false);
-  const [backingUp, setBackingUp] = useState(false);
   const [nickname, setNickname] = useState("");
   const [avatarUrl, setAvatarUrl] = useState("");
   const [avatarBroken, setAvatarBroken] = useState(false);
@@ -176,10 +169,13 @@ export default function SettingsPage() {
   const [autostart, setAutostartInfo] = useState<{ supported: boolean; enabled: boolean } | null>(null);
   const [savingAutostart, setSavingAutostart] = useState(false);
 
-  // 备份恢复 / 导出。
-  const [restoreTarget, setRestoreTarget] = useState<{ name?: string; path?: string; label: string } | null>(null);
-  const [restoring, setRestoring] = useState(false);
-  const [exportingName, setExportingName] = useState<string | null>(null);
+  // 数据归档：勾选模块、选择位置导出或从归档文件导入。
+  const [archiveModules, setArchiveModules] = useState<string[]>(() =>
+    ARCHIVE_MODULES.map((item) => item.key),
+  );
+  const [archiveExporting, setArchiveExporting] = useState(false);
+  const [archiveImporting, setArchiveImporting] = useState(false);
+  const [importTarget, setImportTarget] = useState<string | null>(null);
 
   // 注销账号确认。
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -243,19 +239,6 @@ export default function SettingsPage() {
       setLoading(false);
     }
   }, []);
-
-  const loadBackups = useCallback(async () => {
-    if (!token) return;
-    setBackupLoading(true);
-    try {
-      const data = await request<{ items: BackupItem[] }>("/api/data/backups");
-      setBackups(data.items);
-    } catch {
-      // 未登录或后端不可达时保留上一次列表
-    } finally {
-      setBackupLoading(false);
-    }
-  }, [token]);
 
   const saveProfile = async () => {
     const value = nickname.trim();
@@ -321,71 +304,81 @@ export default function SettingsPage() {
     }
   };
 
-  /** 确认从所选快照恢复：后端在线覆盖数据库，完成后刷新页面重新拉取全部数据。 */
-  const confirmRestore = async () => {
-    if (!restoreTarget) return;
-    setRestoring(true);
+  /** 由用户选择保存位置，导出勾选的数据模块为 JSON 归档文件。 */
+  const handleArchiveExport = async () => {
+    if (archiveModules.length === 0) {
+      notifications.show({ message: "请至少勾选一个要保存的数据模块", color: "red" });
+      return;
+    }
+    setArchiveExporting(true);
     try {
-      await restoreBackup({
-        ...(restoreTarget.name ? { name: restoreTarget.name } : {}),
-        ...(restoreTarget.path ? { path: restoreTarget.path } : {}),
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+      const target = await save({
+        defaultPath: `studia-archive-${stamp}.json`,
+        filters: [{ name: "数据归档", extensions: ["json"] }],
       });
-      // 数据库已恢复：清空本机所有账号分区的会话副本并锁定写入，
-      // 避免旧本地记录在刷新后的首次同步中覆盖恢复结果。
-      try {
-        const { resetLocalHistoryForRestore } = await import("../stores/historyStore");
-        await resetLocalHistoryForRestore();
-      } catch {
-        // 本地清理失败不阻塞刷新提示。
-      }
-      setRestoreTarget(null);
-      notifications.show({
-        id: SAVED_NOTIFICATION_ID,
-        message: "已恢复备份，即将刷新页面",
-        color: "green",
-        autoClose: 2500,
-      });
-      setTimeout(() => window.location.reload(), 1200);
+      if (!target) return;
+      const result = await exportDataArchive(archiveModules, target);
+      notifications.show({ message: result.message || "已导出所选数据归档", color: "green" });
     } catch (err) {
-      notifications.show({ message: `恢复失败：${describe(err)}`, color: "red" });
+      notifications.show({ message: `导出失败：${describe(err)}`, color: "red" });
     } finally {
-      setRestoring(false);
+      setArchiveExporting(false);
     }
   };
 
-  /** 从任意位置挑一个 .db 快照文件进行恢复。 */
-  const pickRestoreFile = async () => {
+  /** 选择归档文件后弹出覆盖确认框。 */
+  const pickArchiveImport = async () => {
+    if (archiveModules.length === 0) {
+      notifications.show({ message: "请至少勾选一个要导入的数据模块", color: "red" });
+      return;
+    }
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const picked = await open({
         multiple: false,
         directory: false,
-        filters: [{ name: "备份文件", extensions: ["db"] }],
+        filters: [{ name: "数据归档", extensions: ["json"] }],
       });
       if (typeof picked !== "string" || !picked) return;
-      const label = picked.split(/[\\/]/).pop() ?? picked;
-      setRestoreTarget({ path: picked, label });
+      setImportTarget(picked);
     } catch {
       notifications.show({ message: "无法打开文件选择框（仅桌面应用可用）", color: "red" });
     }
   };
 
-  /** 把某份快照导出到用户选择的位置（U 盘 / 网盘目录等）。 */
-  const handleExport = async (name: string) => {
-    setExportingName(name);
+  /** 确认后导入勾选模块；若包含知识库则重建向量索引。 */
+  const confirmArchiveImport = async () => {
+    if (!importTarget) return;
+    setArchiveImporting(true);
     try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const target = await save({
-        defaultPath: name,
-        filters: [{ name: "备份文件", extensions: ["db"] }],
-      });
-      if (!target) return;
-      await exportBackup(name, target);
-      notifications.show({ message: "已导出备份文件", color: "green" });
+      const result = await importDataArchive(archiveModules, importTarget);
+      setImportTarget(null);
+      if (result.needsReindex) {
+        notifications.show({ message: "知识库已导入，正在重建向量索引…", color: "blue" });
+        try {
+          await reindexKnowledgeBase();
+          notifications.show({
+            message: result.message || "归档导入完成，向量索引已重建",
+            color: "green",
+          });
+        } catch (err) {
+          notifications.show({
+            message: `索引重建失败，需手动重试：${describe(err)}`,
+            color: "red",
+          });
+        }
+      } else {
+        notifications.show({ message: result.message || "归档导入完成", color: "green" });
+      }
+      // 导入后刷新页面，让本地缓存的设置与会话重新从服务端加载。
+      setTimeout(() => window.location.reload(), 1200);
     } catch (err) {
-      notifications.show({ message: `导出失败：${describe(err)}`, color: "red" });
+      notifications.show({ message: `导入失败：${describe(err)}`, color: "red" });
     } finally {
-      setExportingName(null);
+      setArchiveImporting(false);
     }
   };
 
@@ -414,19 +407,6 @@ export default function SettingsPage() {
     }
   };
 
-  const createBackup = async () => {
-    setBackingUp(true);
-    try {
-      await request<{ item: BackupItem }>("/api/data/backups", { method: "POST" });
-      notifications.show({ message: "已生成新的备份快照", color: "green" });
-      await loadBackups();
-    } catch (err) {
-      notifications.show({ message: `备份失败：${describe(err)}`, color: "red" });
-    } finally {
-      setBackingUp(false);
-    }
-  };
-
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
@@ -436,10 +416,6 @@ export default function SettingsPage() {
     setAvatarUrl(user?.avatarUrl ?? "");
     setAvatarBroken(false);
   }, [user?.nickname, user?.avatarUrl]);
-
-  useEffect(() => {
-    if (tab === "data") void loadBackups();
-  }, [tab, loadBackups]);
 
   useEffect(() => {
     let cancelled = false;
@@ -864,9 +840,9 @@ export default function SettingsPage() {
           {tab === "data" && (
             <>
               {!token && (
-                <SectionCard title="数据与备份" subtitle="登录后可以创建、恢复和导出本机数据快照">
+                <SectionCard title="数据与备份" subtitle="不自动备份，由你选择要保存的内容与位置">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                    <span className="ls-muted">当前未登录，登录后可管理数据库备份。</span>
+                    <span className="ls-muted">登录后可以导出或导入本机数据</span>
                     <Button
                       size="sm"
                       onClick={() => navigate("/login", { state: { from: "/settings?tab=data" } })}
@@ -880,96 +856,61 @@ export default function SettingsPage() {
               {token && (
                 <SectionCard
                   title="数据与备份"
-                  subtitle="知识库、学习记录与账号都保存在本机 · 自动保留最近 7 日与 4 周备份"
-                  extra={
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <Button
-                        variant="default"
-                        size="xs"
-                        leftSection={<IconUpload size={14} stroke={1.9} />}
-                        onClick={() => void pickRestoreFile()}
-                      >
-                        从文件恢复
-                      </Button>
-                      <Button
-                        variant="light"
-                        size="xs"
-                        loading={backingUp}
-                        leftSection={<IconDatabase size={14} stroke={1.9} />}
-                        onClick={() => void createBackup()}
-                      >
-                        立即备份
-                      </Button>
-                    </div>
-                  }
+                  subtitle="不自动备份，由你选择要保存的内容与位置"
                 >
-                  {backupLoading && backups.length === 0 ? (
-                    <SkeletonCard lines={2} padding={12} />
-                  ) : backups.length === 0 ? (
-                    <div className="ls-muted">还没有备份记录，点击「立即备份」生成第一份备份。</div>
-                  ) : (
-                    <div className="ls-backup-list">
-                      {(showAllBackups ? backups : backups.slice(0, 6)).map((item) => (
-                        <div key={item.name} className="ls-backup-row">
-                          <span className="ls-backup-name">{backupLabel(item.name)}</span>
-                          <span className="ls-muted ls-num">
-                            {item.size_bytes >= 1048576
-                              ? `${(item.size_bytes / 1048576).toFixed(1)} MB`
-                              : `${Math.max(1, Math.round(item.size_bytes / 1024))} KB`}
-                          </span>
-                          <span className="ls-muted ls-num">{item.modified}</span>
-                          <span style={{ display: "inline-flex", gap: 6 }}>
-                            <Button
-                              variant="subtle"
-                              size="compact-xs"
-                              leftSection={<IconRestore size={12} stroke={1.9} />}
-                              onClick={() =>
-                                setRestoreTarget({
-                                  name: item.name,
-                                  label: `${backupLabel(item.name)}（${item.modified}）`,
-                                })
-                              }
-                            >
-                              恢复
-                            </Button>
-                            <Button
-                              variant="subtle"
-                              size="compact-xs"
-                              loading={exportingName === item.name}
-                              leftSection={<IconDownload size={12} stroke={1.9} />}
-                              onClick={() => void handleExport(item.name)}
-                            >
-                              导出
-                            </Button>
-                          </span>
+                  <div className="ls-muted" style={{ fontSize: 13, marginBottom: 12 }}>
+                    勾选要存储的数据模块，导出时自行选择保存位置；导入时仅处理所选模块。
+                  </div>
+                  <Checkbox.Group value={archiveModules} onChange={setArchiveModules}>
+                    <div
+                      style={{
+                        display: "grid",
+                        gap: 10,
+                        gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                      }}
+                    >
+                      {ARCHIVE_MODULES.map((item) => (
+                        <div
+                          key={item.key}
+                          style={{
+                            border: "1px solid var(--line)",
+                            borderRadius: 10,
+                            padding: "10px 12px",
+                          }}
+                        >
+                          <Checkbox
+                            value={item.key}
+                            label={item.label}
+                            description={item.description}
+                          />
                         </div>
                       ))}
                     </div>
-                  )}
-                  {backups.length > 6 && (
-                    <div style={{ marginTop: 8 }}>
-                      <Button
-                        variant="subtle"
-                        size="xs"
-                        onClick={() => setShowAllBackups((value) => !value)}
-                      >
-                        {showAllBackups ? "收起" : `查看全部 ${backups.length} 份备份`}
-                      </Button>
-                    </div>
-                  )}
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
+                  </Checkbox.Group>
+                  <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" }}>
                     <Button
-                      variant="subtle"
-                      size="xs"
-                      loading={backupLoading}
-                      leftSection={<IconRefresh size={13} stroke={1.9} />}
-                      onClick={() => void loadBackups()}
+                      variant="light"
+                      size="sm"
+                      loading={archiveExporting}
+                      disabled={archiveModules.length === 0}
+                      leftSection={<IconDownload size={15} stroke={1.9} />}
+                      onClick={() => void handleArchiveExport()}
                     >
-                      刷新列表
+                      导出所选内容
                     </Button>
-                    <span className="ls-muted" style={{ fontSize: 12 }}>
-                      可从备份恢复（恢复前会自动保留当前数据），也可导出到 U 盘等位置保存
-                    </span>
+                    <Button
+                      variant="default"
+                      size="sm"
+                      loading={archiveImporting}
+                      disabled={archiveModules.length === 0}
+                      leftSection={<IconUpload size={15} stroke={1.9} />}
+                      onClick={() => void pickArchiveImport()}
+                    >
+                      从归档文件导入
+                    </Button>
+                  </div>
+                  <div className="ls-muted" style={{ fontSize: 12, marginTop: 10 }}>
+                    导入会用归档内容覆盖当前账号对应模块的数据；含 API Key 的归档文件请妥善保管。
                   </div>
                 </SectionCard>
               )}
@@ -1080,28 +1021,24 @@ export default function SettingsPage() {
       <UpdateDialog opened={updateOpen} onClose={() => setUpdateOpen(false)} />
 
       <Modal
-        opened={restoreTarget !== null}
+        opened={importTarget !== null}
         onClose={() => {
-          if (!restoring) setRestoreTarget(null);
+          if (!archiveImporting) setImportTarget(null);
         }}
-        title="从备份恢复数据库"
+        title="从归档文件导入"
         centered
       >
-        {restoreTarget && (
-          <>
-            <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />} style={{ marginBottom: 12 }}>
-              将用备份「{restoreTarget.label}」覆盖当前数据：当前的学习记录、知识库与账号都会被替换。恢复前会自动保留一份当前数据，可用于回退。
-            </Alert>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <Button variant="default" size="sm" disabled={restoring} onClick={() => setRestoreTarget(null)}>
-                取消
-              </Button>
-              <Button color="orange" size="sm" loading={restoring} onClick={() => void confirmRestore()}>
-                确认恢复
-              </Button>
-            </div>
-          </>
-        )}
+        <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />} style={{ marginBottom: 12 }}>
+          将用归档文件覆盖当前账号所选模块的数据（已勾选 {archiveModules.length} 个模块），此操作不可撤销，请确认后再继续。
+        </Alert>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <Button variant="default" size="sm" disabled={archiveImporting} onClick={() => setImportTarget(null)}>
+            取消
+          </Button>
+          <Button color="orange" size="sm" loading={archiveImporting} onClick={() => void confirmArchiveImport()}>
+            确认导入
+          </Button>
+        </div>
       </Modal>
 
       <Modal
