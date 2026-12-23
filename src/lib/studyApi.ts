@@ -699,6 +699,11 @@ export async function aiChatHistory(): Promise<AiChatItem[]> {
   return data.items;
 }
 
+/** 清空当前账号的 AI 答疑历史（服务端持久化记录一并删除）。 */
+export function aiChatClearHistory(): Promise<{ ok: boolean }> {
+  return request("/api/ai/chat/history", { method: "DELETE" });
+}
+
 export function createDiagnosis(input: {
   planId: string;
   startDate?: string;

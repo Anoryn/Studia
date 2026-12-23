@@ -277,13 +277,6 @@
   box-shadow: 0 -8px 30px -24px var(--ink), var(--shadow-float);
   backdrop-filter: blur(14px);
 }
-[data-view="qa"] .ls-qa-context-row { display: flex; align-items: center; }
-[data-view="qa"] .ls-qa-context-input { width: min(100%, 330px); }
-[data-view="qa"] .ls-qa-context-input .mantine-TextInput-input {
-  height: 34px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--surface-2) 76%, transparent);
-}
 [data-view="qa"] .ls-qa-composer-row { align-items: center; gap: 10px; }
 [data-view="qa"] .ls-qa-composer-row .mantine-Textarea-root { min-width: 0; flex: 1; }
 [data-view="qa"] .ls-qa-question-input .mantine-Textarea-input {

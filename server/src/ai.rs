@@ -48,7 +48,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/ai/chat/send", post(send_chat))
         .route("/api/ai/chat/stream", post(send_chat_stream))
-        .route("/api/ai/chat/history", get(chat_history))
+        .route("/api/ai/chat/history", get(chat_history).delete(clear_chat_history))
         .route("/api/ai/diagnosis/create", post(create_diagnosis))
         .route("/api/ai/diagnosis/history", get(diagnosis_history))
         .route("/api/ai/diagnosis/detail/{id}", get(diagnosis_detail))
@@ -558,6 +558,17 @@ async fn chat_history(
     Ok(Json(json!({ "items": items })))
 }
 
+/// `DELETE /api/ai/chat/history` —— 清空当前登录用户的答疑历史（含前端上下文）。
+async fn clear_chat_history(
+    AuthUser { id: user_id, .. }: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, AppError> {
+    state.db.with(|conn| {
+        conn.execute("DELETE FROM ai_chats WHERE user_id = ?1", params![user_id])
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---------------------------------------------------------------------------
 // 学习诊断
 // ---------------------------------------------------------------------------
@@ -1014,5 +1025,45 @@ mod tests {
             .with(|conn| conn.query_row("SELECT COUNT(*) FROM ai_chats", [], |row| row.get(0)))
             .expect("count");
         assert_eq!(count, 0, "回答写入失败时问题不得单独留库");
+    }
+
+    #[tokio::test]
+    async fn clear_chat_history_only_deletes_current_user() {
+        let state = test_state();
+        state
+            .db
+            .with(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO ai_chats (id, user_id, role, content, created_at) VALUES
+                     ('c1', 'u1', 'user', 'q1', '2026-01-01T00:00:00Z'),
+                     ('c2', 'u1', 'assistant', 'a1', '2026-01-01T00:00:00Z'),
+                     ('c3', 'u2', 'user', 'q2', '2026-01-01T00:00:00Z');",
+                )
+            })
+            .expect("seed chat history");
+
+        let response = clear_chat_history(
+            AuthUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                nickname: "Alice".to_string(),
+            },
+            State(state.clone()),
+        )
+        .await
+        .expect("clear history");
+        assert_eq!(response.0, json!({ "ok": true }));
+
+        let remaining: Vec<String> = state
+            .db
+            .with(|conn| {
+                let mut stmt = conn.prepare("SELECT id FROM ai_chats ORDER BY id")?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                rows
+            })
+            .expect("query remaining");
+        assert_eq!(remaining, vec!["c3".to_string()]);
     }
 }

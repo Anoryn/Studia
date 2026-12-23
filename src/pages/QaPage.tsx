@@ -1,4 +1,4 @@
-import { ActionIcon, Alert, Button, Collapse, Loader, TextInput, Textarea } from "@mantine/core";
+import { ActionIcon, Alert, Button, Collapse, Loader, Textarea } from "@mantine/core";
 import {
   IconAlertCircle,
   IconArrowUp,
@@ -13,7 +13,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import MarkdownBody from "../components/message/MarkdownBody";
 import { aiChatStream, type AiChatStreamHandle } from "../lib/api";
-import { aiChatHistory, type AiChatItem, type ChatCitation } from "../lib/studyApi";
+import { aiChatClearHistory, aiChatHistory, type AiChatItem, type ChatCitation } from "../lib/studyApi";
 import type { Citation } from "../types/citation";
 
 interface DisplayMessage {
@@ -55,24 +55,29 @@ export default function QaPage() {
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [content, setContent] = useState("");
-  const [knowledgePoint, setKnowledgePoint] = useState("");
   const [sending, setSending] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const handleRef = useRef<AiChatStreamHandle | null>(null);
   const pendingRef = useRef<{ userId: string; assistantId: string; question: string } | null>(null);
+  /** 递增序号用于丢弃过期的 loadHistory 响应，避免与清屏竞态。 */
+  const historySeqRef = useRef(0);
 
   const loadHistory = useCallback(async () => {
+    const seq = ++historySeqRef.current;
     setLoadingHistory(true);
     setHistoryError(null);
     try {
       const items = await aiChatHistory();
-      setMessages(items.map(toDisplay));
+      if (historySeqRef.current === seq) setMessages(items.map(toDisplay));
     } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : String(err));
+      if (historySeqRef.current === seq) {
+        setHistoryError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingHistory(false);
+      if (historySeqRef.current === seq) setLoadingHistory(false);
     }
   }, []);
 
@@ -103,7 +108,6 @@ export default function QaPage() {
 
     const pendingUserId = `pending-u-${Date.now()}`;
     const pendingAssistantId = `pending-a-${Date.now()}`;
-    const kp = knowledgePoint.trim() || null;
     pendingRef.current = { userId: pendingUserId, assistantId: pendingAssistantId, question };
 
     setMessages((prev) => [
@@ -112,7 +116,7 @@ export default function QaPage() {
         id: pendingUserId,
         role: "user",
         content: question,
-        knowledgePoint: kp,
+        knowledgePoint: null,
         citations: [],
         createdAt: new Date().toISOString(),
       },
@@ -120,7 +124,7 @@ export default function QaPage() {
         id: pendingAssistantId,
         role: "assistant",
         content: "",
-        knowledgePoint: kp,
+        knowledgePoint: null,
         citations: [],
         createdAt: new Date().toISOString(),
         pending: true,
@@ -133,7 +137,7 @@ export default function QaPage() {
       );
     };
 
-    handleRef.current = aiChatStream(question, kp ?? undefined, {
+    handleRef.current = aiChatStream(question, undefined, {
       onCitations: (citations) => patchPending({ citations }),
       onToken: (text) => {
         setMessages((prev) =>
@@ -183,6 +187,29 @@ export default function QaPage() {
     );
   };
 
+  const clearHistory = async () => {
+    if (clearing) return;
+    setClearing(true);
+    setSendError(null);
+    if (sending) {
+      stop();
+      handleRef.current = null;
+      pendingRef.current = null;
+      setSending(false);
+    }
+    // 使可能在途的 loadHistory 响应失效，避免清屏后又被旧数据覆盖。
+    historySeqRef.current += 1;
+    setLoadingHistory(false);
+    try {
+      await aiChatClearHistory();
+      setMessages([]);
+    } catch (err) {
+      setSendError(`清空历史失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
     <div className="ls-qa-page">
       <div className="ls-qa-toolbar">
@@ -200,7 +227,8 @@ export default function QaPage() {
             variant="subtle"
             size="compact-xs"
             leftSection={<IconTrash size={13} stroke={1.9} />}
-            onClick={() => setMessages([])}
+            disabled={clearing}
+            onClick={() => void clearHistory()}
           >
             清屏
           </Button>
@@ -346,15 +374,6 @@ export default function QaPage() {
       )}
 
       <div className="ls-card ls-qa-composer">
-        <div className="ls-qa-context-row">
-          <TextInput
-            aria-label="当前知识点（可选）"
-            placeholder="当前知识点（可选），如：线性代数 · 二次型"
-            value={knowledgePoint}
-            onChange={(event) => setKnowledgePoint(event.currentTarget.value)}
-            className="ls-qa-context-input"
-          />
-        </div>
         <div className="ls-qa-composer-row">
           <Textarea
             className="ls-qa-question-input"
