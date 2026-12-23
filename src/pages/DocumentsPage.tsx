@@ -43,6 +43,14 @@ function baseName(path: string): string {
   return parts.length > 0 ? parts[parts.length - 1] : path;
 }
 
+/** 把后端 failed_files.source 映射回本次导入的原始路径（目录导入时为相对目录路径）。 */
+function resolveFailedPath(path: string, source: string, view: IngestJobView): string {
+  const isDirectory = view.source.endsWith("/") || view.total_files > 1;
+  if (!isDirectory) return path;
+  const sep = path.includes("\\") ? "\\" : "/";
+  return `${path.replace(/[\\/]+$/, "")}${sep}${source.split("/").join(sep)}`;
+}
+
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -70,7 +78,6 @@ export default function DocumentsPage() {
   const [lastPaths, setLastPaths] = useState<string[]>([]);
   const runRef = useRef(0);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [ingestWarning, setIngestWarning] = useState<string | null>(null);
   const [failedFiles, setFailedFiles] = useState<FailedFile[]>([]);
 
   const jobActive = job !== null && (job.status === "running" || job.status === "cancelling");
@@ -92,26 +99,21 @@ export default function DocumentsPage() {
     return documents.filter((item) => item.source.toLowerCase().includes(keyword));
   }, [documents, query]);
 
-  const reload = useCallback(async () => {
-    setList({ status: "loading" });
-    try {
-      setList({ status: "success", documents: await listDocuments(collectionParam) });
-    } catch (error) {
-      setList({ status: "error", message: describe(error) });
-    }
-  }, [collectionParam]);
-
-  const refresh = useCallback(async () => {
-    try {
-      setList({ status: "success", documents: await listDocuments(collectionParam) });
-    } catch (error) {
-      setList({ status: "error", message: describe(error) });
-    }
-  }, [collectionParam]);
+  const loadDocuments = useCallback(
+    async (showLoading: boolean) => {
+      if (showLoading) setList({ status: "loading" });
+      try {
+        setList({ status: "success", documents: await listDocuments(collectionParam) });
+      } catch (error) {
+        setList({ status: "error", message: describe(error) });
+      }
+    },
+    [collectionParam],
+  );
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    void loadDocuments(true);
+  }, [loadDocuments]);
 
   useEffect(() => {
     setSelected(new Set());
@@ -119,9 +121,9 @@ export default function DocumentsPage() {
   }, [collectionParam]);
 
   const afterDelete = useCallback(async () => {
-    await refresh();
+    await loadDocuments(false);
     await loadCollections();
-  }, [refresh, loadCollections]);
+  }, [loadDocuments, loadCollections]);
 
   /** 轮询后台导入任务直到结束；runId 变化（新任务或卸载）时旧轮询自动失效。 */
   const waitForJob = useCallback((id: string, runId: number) => {
@@ -150,11 +152,9 @@ export default function DocumentsPage() {
       const runId = ++runRef.current;
       setLastPaths(paths);
       setNotice(null);
-      setIngestWarning(null);
       setFailedFiles([]);
 
       const allFailures: FailedFile[] = [];
-      const warningParts: string[] = [];
       const summaryParts: string[] = [];
       let allOk = true;
       let cancelled = false;
@@ -167,9 +167,12 @@ export default function DocumentsPage() {
           const view = await waitForJob(id, runId);
           if (runRef.current !== runId) return;
 
-          allFailures.push(...view.failed_files);
-          if (view.warning) warningParts.push(view.warning);
-
+          allFailures.push(
+            ...view.failed_files.map((failure) => ({
+              ...failure,
+              path: resolveFailedPath(path, failure.source, view),
+            })),
+          );
           if (view.status === "done") {
             if (view.chunks === 0) {
               summaryParts.push(`${view.source} 没有可索引的内容（0 个片段）`);
@@ -201,7 +204,6 @@ export default function DocumentsPage() {
       const failedSuffix =
         allFailures.length > 0 ? `（${allFailures.length} 个文件失败）` : "";
       setFailedFiles(allFailures);
-      setIngestWarning(warningParts.length > 0 ? warningParts.join("；") : null);
       if (summaryParts.length > 0) {
         setNotice({
           kind: allOk && allFailures.length === 0 ? "success" : "error",
@@ -209,10 +211,10 @@ export default function DocumentsPage() {
         });
       }
       if (!cancelled) setJob(null);
-      await refresh();
+      await loadDocuments(false);
       await loadCollections();
     },
-    [collectionParam, refresh, loadCollections, waitForJob],
+    [collectionParam, loadDocuments, loadCollections, waitForJob],
   );
 
   const cancelIngest = useCallback(async () => {
@@ -273,6 +275,9 @@ export default function DocumentsPage() {
 
   const batchBlocked = collectionParam === undefined;
   const hasDocuments = list.status === "success" && list.documents.length > 0;
+  const retryPaths = failedFiles
+    .map((failure) => failure.path)
+    .filter((path): path is string => path !== undefined);
 
   return (
     <PageShell
@@ -341,18 +346,6 @@ export default function DocumentsPage() {
         </Alert>
       )}
 
-      {ingestWarning !== null && (
-        <Alert
-          variant="light"
-          color="yellow"
-          icon={<IconAlertTriangle size={16} />}
-          withCloseButton
-          onClose={() => setIngestWarning(null)}
-        >
-          索引完成，但：{ingestWarning}
-        </Alert>
-      )}
-
       {failedFiles.length > 0 && (
         <Alert
           variant="light"
@@ -363,14 +356,14 @@ export default function DocumentsPage() {
         >
           部分文件解析或读取失败（如加密 PDF、超出大小限制），请检查后重试：
           {failedFiles.map((f) => `${f.source}（${f.error}）`).join("；")}。失败文件未写入任何集合。
-          {lastPaths.length > 0 && (
+          {retryPaths.length > 0 && (
             <div style={{ marginTop: 8 }}>
               <Button
                 variant="light"
                 color="yellow"
                 size="compact-xs"
                 disabled={jobActive}
-                onClick={() => void ingest(lastPaths)}
+                onClick={() => void ingest(retryPaths)}
               >
                 重试失败项
               </Button>
@@ -398,7 +391,7 @@ export default function DocumentsPage() {
         <Alert color="red" variant="light" icon={<IconAlertCircle size={16} />} title="文档列表加载失败">
           <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" }}>
             <span style={{ wordBreak: "break-all" }}>{list.message}</span>
-            <Button variant="light" color="red" size="compact-xs" onClick={() => void reload()}>
+            <Button variant="light" color="red" size="compact-xs" onClick={() => void loadDocuments(true)}>
               重试
             </Button>
           </div>

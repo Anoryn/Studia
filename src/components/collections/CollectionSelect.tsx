@@ -19,6 +19,13 @@ export default function CollectionSelect() {
     void load();
   }, [load]);
 
+  // 只有单个集合时选择器不渲染，但仍把选中值落到该集合：知识库页据此可直接按集合批量删除。
+  useEffect(() => {
+    if (collections.length === 1 && selectedId !== collections[0].id) {
+      select(collections[0].id);
+    }
+  }, [collections, selectedId, select]);
+
   // 只有一个集合（默认集合）时集合切换没有任何意义：直接不渲染，知识库页保持干净。
   // 当存在 2 个及以上集合（通过接口或后续入口创建）时自动出现。
   if (collections.length <= 1) return null;

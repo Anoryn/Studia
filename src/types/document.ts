@@ -11,6 +11,8 @@ export interface DeleteDocumentResult {
 export interface FailedFile {
   source: string;
   error: string;
+  /** 原始导入路径（前端按本次导入的 source→path 映射补全，用于仅重试失败项）。 */
+  path?: string;
 }
 
 export interface IngestResult {
@@ -18,7 +20,6 @@ export interface IngestResult {
   source: string;
   collection_id?: string;
   replaced?: boolean;
-  warning?: string;
   failed_files?: FailedFile[];
 }
 
@@ -35,7 +36,6 @@ export interface IngestJobView {
   indexed_chunks: number;
   completed: string[];
   failed_files: FailedFile[];
-  warning: string | null;
   error: string | null;
   chunks: number;
   source: string;
