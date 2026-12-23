@@ -38,6 +38,7 @@ function findChrome() {
 const AUTH_ROUTES = [
   { path: "/", title: null, expect: null },
   { path: "/documents", title: "知识库", expect: "知识库" },
+  { path: "/papers", title: "创作论文", expect: "创作论文" },
   { path: "/study", title: null, expect: "学习节奏" },
   { path: "/plans", title: "学习计划", expect: "学习计划" },
   { path: "/checkin", title: "学习打卡", expect: "学习打卡" },

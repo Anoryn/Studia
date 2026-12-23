@@ -14,6 +14,7 @@ const DocumentsPage = lazy(() => import("./pages/DocumentsPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 const MessagesPage = lazy(() => import("./pages/MessagesPage"));
 const MistakesPage = lazy(() => import("./pages/MistakesPage"));
+const PapersPage = lazy(() => import("./pages/PapersPage"));
 const PlansPage = lazy(() => import("./pages/PlansPage"));
 const ReviewPage = lazy(() => import("./pages/ReviewPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
@@ -74,6 +75,8 @@ export default function App() {
         <Route element={<RootLayout />}>
           <Route path="/" element={<ChatPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
+          {/* 创作论文：草稿保存在本机，游客也可使用 */}
+          <Route path="/papers" element={<PapersPage />} />
           {/* 兼容旧链接：统一收敛到新入口 */}
           <Route path="/models" element={<Navigate to="/settings" replace />} />
           <Route path="/qa" element={<Navigate to="/assistant?tab=qa" replace />} />

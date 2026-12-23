@@ -4,6 +4,7 @@ import {
   IconBooks,
   IconCalendarCheck,
   IconChevronDown,
+  IconFeather,
   IconHistory,
   IconKeyboard,
   IconSchool,
@@ -162,6 +163,7 @@ export default function TopNavigation() {
         <nav className="primary-nav" aria-label="主导航">
           <NavLink to="/" end><IconMessageCircle />对话</NavLink>
           <NavLink to="/documents"><IconBooks />知识库</NavLink>
+          <NavLink to="/papers"><IconFeather />创作论文</NavLink>
           {[
             { title: "学习空间", menu: "学习工具", icon: IconSchool, to: "/study", items: lessons,
               active: pathname === "/study" || lessons.some((item) => item.to === pathname) },

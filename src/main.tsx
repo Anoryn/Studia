@@ -20,6 +20,7 @@ import "./styles/tokens.css";
 import "./styles/theme.css";
 import "./styles/reading.css";
 import "./styles/learning.css";
+import "./styles/papers.css";
 
 // 启动就读一次会话历史。纯浏览器里读不到会降级成内存态，不阻塞渲染。
 void useHistoryStore.getState().hydrate();
