@@ -162,21 +162,15 @@ async fn send_chat(
         .collect();
     let citations_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".to_string());
 
-    // 3) 落库：用户消息 + 助手回答（附引用）。
-    let now = db::now_iso();
-    let user_chat_id = db::new_id();
-    let assistant_chat_id = db::new_id();
-
-    state.db.with(|conn| {
-        conn.execute(
-            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'user', ?3, ?4, NULL, ?5)",
-            params![user_chat_id, user_id, content, knowledge_point, now],
-        )?;
-        conn.execute(
-            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
-            params![assistant_chat_id, user_id, answer, knowledge_point, citations_json, now],
-        )
-    })?;
+    // 3) 落库：用户消息 + 助手回答（附引用），同一事务内提交。
+    let (user_chat_id, assistant_chat_id, now) = persist_qa_pair(
+        &state.db,
+        &user_id,
+        &content,
+        &answer,
+        knowledge_point.as_deref(),
+        &citations_json,
+    )?;
 
     tracing::info!(
         grounded,
@@ -376,25 +370,22 @@ async fn run_chat_stream(
         return;
     }
 
-    // 3) 落库：用户消息 + 助手回答（附引用），与 send_chat 相同结构。
-    let now = db::now_iso();
-    let user_chat_id = db::new_id();
-    let assistant_chat_id = db::new_id();
-    let persisted = state.db.with(|conn| {
-        conn.execute(
-            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'user', ?3, ?4, NULL, ?5)",
-            params![user_chat_id, user_id, content, knowledge_point, now],
-        )?;
-        conn.execute(
-            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
-            params![assistant_chat_id, user_id, answer, knowledge_point, citations_json, now],
-        )
-    });
-    if let Err(error) = persisted {
-        tracing::error!(error = %error, "failed to persist streamed ai chat");
-        emit_stream_error(&mut tx, "回答已生成但保存失败").await;
-        return;
-    }
+    // 3) 落库：用户消息 + 助手回答（附引用），与 send_chat 共用同一事务函数。
+    let (user_chat_id, assistant_chat_id, now) = match persist_qa_pair(
+        &state.db,
+        &user_id,
+        &content,
+        &answer,
+        knowledge_point.as_deref(),
+        &citations_json,
+    ) {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::error!(error = %error, "failed to persist streamed ai chat");
+            emit_stream_error(&mut tx, "回答已生成但保存失败").await;
+            return;
+        }
+    };
 
     tracing::info!(
         grounded,
@@ -429,6 +420,34 @@ async fn run_chat_stream(
         .to_string(),
     )
     .await;
+}
+
+/// 在单个事务内同时写入问题与回答，任一条失败则整体回滚，避免只留下孤立的用户问题。
+/// 返回 `(user_chat_id, assistant_chat_id, created_at)`。
+fn persist_qa_pair(
+    db: &db::Db,
+    user_id: &str,
+    content: &str,
+    answer: &str,
+    knowledge_point: Option<&str>,
+    citations_json: &str,
+) -> Result<(String, String, String), AppError> {
+    let now = db::now_iso();
+    let user_chat_id = db::new_id();
+    let assistant_chat_id = db::new_id();
+    db.with(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'user', ?3, ?4, NULL, ?5)",
+            params![user_chat_id, user_id, content, knowledge_point, now],
+        )?;
+        tx.execute(
+            "INSERT INTO ai_chats (id, user_id, role, content, knowledge_point, citations, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, ?6)",
+            params![assistant_chat_id, user_id, answer, knowledge_point, citations_json, now],
+        )?;
+        tx.commit()?;
+        Ok((user_chat_id.clone(), assistant_chat_id.clone(), now.clone()))
+    })
 }
 
 /// 最近对话历史条数（user + assistant 合计）。
@@ -902,5 +921,81 @@ fn app_error_message(error: AppError) -> String {
         | AppError::Timeout(message) => message,
         AppError::Internal(error) => { tracing::warn!(error = %format!("{error:#}"), "internal error"); crate::error::INTERNAL_ERROR_MESSAGE.to_string() }
         AppError::InternalWithBody { original, .. } => app_error_message(*original),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::test_state;
+
+    #[test]
+    fn persist_qa_pair_saves_both_roles_atomically() {
+        let state = test_state();
+        let (user_id, assistant_id, created_at) = persist_qa_pair(
+            &state.db,
+            "u1",
+            "问题",
+            "回答",
+            Some("导数"),
+            r#"[{"index":1}]"#,
+        )
+        .expect("persist pair");
+        assert_ne!(user_id, assistant_id);
+        assert!(!created_at.is_empty());
+
+        let rows = state
+            .db
+            .with(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, role, content, knowledge_point, citations FROM ai_chats WHERE user_id = 'u1' ORDER BY rowid",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                rows
+            })
+            .expect("query");
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), (user_id.as_str(), "user"));
+        assert_eq!(rows[0].2, "问题");
+        assert_eq!(rows[0].4, None);
+        assert_eq!((rows[1].0.as_str(), rows[1].1.as_str()), (assistant_id.as_str(), "assistant"));
+        assert_eq!(rows[1].2, "回答");
+        assert_eq!(rows[1].3.as_deref(), Some("导数"));
+        assert_eq!(rows[1].4.as_deref(), Some(r#"[{"index":1}]"#));
+    }
+
+    #[test]
+    fn persist_qa_pair_rolls_back_question_when_answer_insert_fails() {
+        let state = test_state();
+        state
+            .db
+            .with(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_assistant BEFORE INSERT ON ai_chats
+                     WHEN NEW.role = 'assistant'
+                     BEGIN SELECT RAISE(ABORT, 'simulated assistant insert failure'); END;",
+                )
+            })
+            .expect("create trigger");
+
+        let err = persist_qa_pair(&state.db, "u1", "问题", "回答", None, "[]")
+            .expect_err("second insert must fail");
+        assert!(matches!(err, AppError::Internal(_)));
+
+        let count: i64 = state
+            .db
+            .with(|conn| conn.query_row("SELECT COUNT(*) FROM ai_chats", [], |row| row.get(0)))
+            .expect("count");
+        assert_eq!(count, 0, "回答写入失败时问题不得单独留库");
     }
 }

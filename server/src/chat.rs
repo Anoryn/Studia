@@ -2,7 +2,8 @@
 //! 登录后跨设备 / 重装不丢，离线时前端仍只用本地 store。
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    handler::Handler,
     routing::{get, put},
     Json, Router,
 };
@@ -14,6 +15,9 @@ use crate::{auth::AuthUser, db, error::AppError, state::AppState};
 
 /// 单个会话 JSON 的体积上限（字符数）：防止异常数据撑爆 SQLite。
 const MAX_SESSION_DATA_CHARS: usize = 4 * 1024 * 1024;
+/// 仅为会话写入路由放宽请求体上限：高于业务层 4 MiB 上限，使超限返回清晰的业务错误，
+/// 而不是被 Axum 默认 2 MiB 上限直接以 413 拒绝；其他路由仍保持默认限制。
+const MAX_SESSION_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const LIST_LIMIT: i64 = 200;
 const MAX_LIST_LIMIT: i64 = 1000;
@@ -54,7 +58,11 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, Value)
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/chat/sessions", get(list_sessions))
-        .route("/api/chat/sessions/{id}", put(upsert_session).delete(delete_session))
+        .route(
+            "/api/chat/sessions/{id}",
+            put(upsert_session.layer(DefaultBodyLimit::max(MAX_SESSION_BODY_BYTES)))
+                .delete(delete_session),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +152,7 @@ async fn upsert_session(
         return Err(AppError::bad_request("会话 id 无效"));
     }
     if request.data.len() > MAX_SESSION_DATA_CHARS {
-        return Err(AppError::bad_request("会话数据过大"));
+        return Err(AppError::bad_request("会话数据过大（上限 4 MiB）"));
     }
     let title: String = request.title.trim().chars().take(MAX_TITLE_CHARS).collect();
     let pinned = if request.pinned { 1_i64 } else { 0_i64 };
@@ -361,5 +369,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn put_session_allows_body_over_2mib_and_reports_business_limit() {
+        use axum::http::{header, StatusCode};
+
+        let state = test_state();
+        state
+            .db
+            .with(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO users (id, username, password_hash, nickname, created_at, updated_at)
+                     VALUES ('test-user', 'tester', 'hash', 'tester', '2026-01-01', '2026-01-01');
+                     INSERT INTO sessions (token, user_id, expires_at, created_at)
+                     VALUES ('test-token', 'test-user', '2099-01-01', '2026-01-01');",
+                )
+            })
+            .expect("seed auth");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let app = router().with_state(state);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/chat/sessions/s1");
+
+        // 超过 Axum 默认 2 MiB、但仍在 8 MiB 请求体上限内：应进入业务层并返回清晰的 400。
+        let oversized = serde_json::json!({
+            "title": "x",
+            "pinned": false,
+            "updatedAt": 1,
+            "data": "a".repeat(MAX_SESSION_DATA_CHARS + 1),
+        })
+        .to_string();
+        let response = client
+            .put(&url)
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .expect("send >2MiB payload");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.expect("json body");
+        assert!(
+            body["error"].as_str().unwrap_or_default().contains("会话数据过大"),
+            "应返回业务层大小错误：{body}"
+        );
+
+        // 超过 8 MiB 请求体上限：仍由 Axum 拒绝，避免超大请求耗尽内存。
+        let huge = serde_json::json!({
+            "title": "x",
+            "pinned": false,
+            "updatedAt": 1,
+            "data": "a".repeat(MAX_SESSION_BODY_BYTES),
+        })
+        .to_string();
+        let response = client
+            .put(&url)
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(huge)
+            .send()
+            .await
+            .expect("send >8MiB payload");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        server.abort();
     }
 }

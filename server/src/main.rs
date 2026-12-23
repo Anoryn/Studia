@@ -252,6 +252,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/query", post(query::query))
         .route("/api/query/stream", post(query::query_stream))
         .merge(auth::router())
+        // chat::router() 仅为 PUT /api/chat/sessions/{id} 单独放宽 DefaultBodyLimit（8 MiB），其余路由仍走默认 2 MiB。
         .merge(chat::router())
         .merge(study::router())
         .merge(mistake::router())
