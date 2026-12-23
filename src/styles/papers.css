@@ -181,6 +181,49 @@
   gap: 12px;
   padding: 16px;
 }
+.paper-ai-card {
+  gap: 10px;
+}
+.paper-ai-card .ls-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.paper-ai-hint {
+  margin: -2px 0 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.paper-ai-actions {
+  display: grid;
+  gap: 6px;
+}
+.paper-ai-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+.paper-ai-result-text {
+  max-height: 230px;
+  overflow: auto;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.paper-ai-result-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .paper-side-head {
   display: flex;
   align-items: center;

@@ -17,17 +17,21 @@ import {
   IconChevronRight,
   IconCircleCheck,
   IconCirclePlus,
+  IconCopy,
   IconDownload,
   IconEye,
   IconFeather,
   IconFileText,
   IconPencil,
   IconPlus,
+  IconPlayerStop,
+  IconSparkles,
   IconTrash,
 } from "@tabler/icons-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import MarkdownBody from "../components/message/MarkdownBody";
 import PageShell from "../components/PageShell";
+import { aiChatStream, type AiChatStreamHandle } from "../lib/api";
 import { formatTimestamp } from "../lib/format";
 import {
   PAPER_KINDS,
@@ -60,6 +64,170 @@ function formatCount(value: number): string {
 
 function stageLabel(stage: PaperStage): string {
   return stage === "done" ? "已完成" : "写作中";
+}
+
+type PaperAiAction = "polish" | "continue" | "outline";
+
+interface PaperAiPanelProps {
+  paperTitle: string;
+  field: string;
+  section: PaperSection | null;
+  onInsert: (content: string) => void;
+}
+
+const PAPER_AI_ACTIONS: { value: PaperAiAction; label: string }[] = [
+  { value: "polish", label: "润色当前内容" },
+  { value: "continue", label: "续写这一节" },
+  { value: "outline", label: "拆分小节结构" },
+];
+
+function buildPaperAiPrompt(
+  action: PaperAiAction,
+  paperTitle: string,
+  field: string,
+  section: PaperSection,
+): string {
+  const context = [
+    `论文题目：${paperTitle.trim() || "未命名论文"}`,
+    field.trim() ? `学科：${field.trim()}` : "",
+    `当前章节：${section.title.trim() || "未命名章节"}`,
+    `当前内容：\n${section.content.trim() || "（空白章节）"}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const instruction =
+    action === "polish"
+      ? "请润色当前章节内容。保留原有观点、事实和引用位置，改善论证衔接、句式和学术表达。只返回润色后的正文，不要解释修改过程。"
+      : action === "continue"
+        ? "请根据论文题目、章节标题和已有内容续写约 250 至 400 字。延续原有论证方向，不虚构具体数据或参考文献。只返回可以直接接在正文后面的内容。"
+        : "请把当前章节拆分成 3 至 5 个逻辑清晰的小节，并为每个小节写一句写作要点。使用 Markdown 二级标题，内容要贴合已有论点。";
+
+  return `${instruction}\n\n${context}`;
+}
+
+function PaperAiPanel({ paperTitle, field, section, onInsert }: PaperAiPanelProps) {
+  const [answer, setAnswer] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const handleRef = useRef<AiChatStreamHandle | null>(null);
+
+  useEffect(
+    () => () => {
+      handleRef.current?.abort();
+      handleRef.current = null;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    handleRef.current?.abort();
+    handleRef.current = null;
+    setAnswer("");
+    setError(null);
+    setSending(false);
+  }, [section?.id]);
+
+  const run = (action: PaperAiAction) => {
+    if (!section || sending) return;
+    setAnswer("");
+    setError(null);
+    setSending(true);
+    handleRef.current = aiChatStream(
+      buildPaperAiPrompt(action, paperTitle, field, section),
+      field.trim() || undefined,
+      {
+        onToken: (text) => setAnswer((current) => current + text),
+        onDone: () => {
+          handleRef.current = null;
+          setSending(false);
+        },
+        onError: (message) => {
+          handleRef.current = null;
+          setSending(false);
+          setError(message);
+        },
+      },
+      { persist: false },
+    );
+  };
+
+  const stop = () => {
+    handleRef.current?.abort();
+    handleRef.current = null;
+    setSending(false);
+  };
+
+  const copyAnswer = async () => {
+    if (!answer.trim()) return;
+    try {
+      await navigator.clipboard.writeText(answer);
+      notifications.show({ message: "AI 结果已复制", color: "green" });
+    } catch {
+      notifications.show({ message: "复制失败，请手动选择文本", color: "yellow" });
+    }
+  };
+
+  return (
+    <section className="ls-card paper-side-card paper-ai-card" aria-label="AI 写作辅助">
+      <div className="paper-side-head">
+        <span className="ls-section-title">
+          <IconSparkles size={15} stroke={1.9} />
+          AI 写作辅助
+        </span>
+        <span className="ls-muted">当前章节</span>
+      </div>
+      <p className="paper-ai-hint">只发送当前章节内容，结果需要你确认后再放入正文。</p>
+      <div className="paper-ai-actions">
+        {PAPER_AI_ACTIONS.map((item) => (
+          <Button
+            key={item.value}
+            variant="light"
+            size="xs"
+            fullWidth
+            disabled={!section || sending}
+            onClick={() => run(item.value)}
+          >
+            {item.label}
+          </Button>
+        ))}
+      </div>
+      {sending && (
+        <Button
+          variant="default"
+          size="xs"
+          fullWidth
+          leftSection={<IconPlayerStop size={13} stroke={1.9} />}
+          onClick={stop}
+        >
+          停止生成
+        </Button>
+      )}
+      {error && (
+        <Alert color="orange" variant="light" icon={<IconAlertCircle size={15} />}>
+          {error}
+        </Alert>
+      )}
+      {answer && (
+        <div className="paper-ai-result">
+          <div className="paper-ai-result-text">{answer}</div>
+          <div className="paper-ai-result-actions">
+            <Button
+              size="compact-xs"
+              leftSection={<IconPlus size={13} stroke={2} />}
+              disabled={sending}
+              onClick={() => onInsert(answer)}
+            >
+              插入正文末尾
+            </Button>
+            <ActionIcon size={28} variant="subtle" aria-label="复制 AI 结果" onClick={() => void copyAnswer()}>
+              <IconCopy size={14} stroke={1.9} />
+            </ActionIcon>
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 /**
@@ -229,6 +397,15 @@ export default function PapersPage() {
     link.remove();
     URL.revokeObjectURL(url);
     notifications.show({ message: "已导出 Markdown 文件", color: "green" });
+  };
+
+  const insertAiAnswer = (content: string) => {
+    if (!active || !currentSection || !content.trim()) return;
+    const existing = currentSection.content.trimEnd();
+    patchSection(currentSection.id, {
+      content: existing ? `${existing}\n\n${content.trim()}\n` : `${content.trim()}\n`,
+    });
+    notifications.show({ message: "AI 结果已插入当前章节", color: "green" });
   };
 
   const removePaper = (paper: Paper) => {
@@ -479,6 +656,13 @@ export default function PapersPage() {
                 添加章节
               </Button>
             </section>
+
+            <PaperAiPanel
+              paperTitle={active.title}
+              field={active.field}
+              section={currentSection}
+              onInsert={insertAiAnswer}
+            />
 
             <section className="ls-card paper-side-card">
               <div className="paper-side-head">

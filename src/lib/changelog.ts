@@ -13,6 +13,17 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.14",
+    date: "2026-12-23",
+    title: "论文写作与问答体验优化",
+    summary: "论文写作台新增 AI 辅助能力，问答页重整为更清晰的对话布局。",
+    highlights: [
+      "论文写作台支持润色、续写和拆分小节结构，并可将结果插入当前章节",
+      "AI 写作请求独立于答疑历史，避免干扰知识库问答上下文",
+      "问答页优化消息层级、引用展示、输入区和窄屏布局",
+    ],
+  },
+  {
     version: "1.0.13",
     date: "2026-12-23",
     title: "新增「创作论文」",

@@ -31,6 +31,10 @@ const QA_SYSTEM_PROMPT: &str = "你是一名耐心、严谨的考研学习助手
 3. 讲解要分步骤、抓住考点和易错点，必要时给出简短的记忆口诀或例题；\n\
 4. 不要复述资料原文，用自己的话组织答案。";
 
+const PAPER_SYSTEM_PROMPT: &str = "你是一名严谨的中文学术写作助手。\n\\
+请尊重用户已有观点和事实，不虚构数据、实验结果或参考文献。\n\\
+按照用户指令直接输出可编辑的论文内容，避免解释工作过程。";
+
 /// 学习诊断：输出结构化 Markdown 报告。
 const DIAGNOSIS_SYSTEM_PROMPT: &str = "你是一名考研学习规划教练，擅长根据学习记录做诊断。\n\
 请根据用户提供的学习计划、打卡统计、薄弱点、任务完成情况，输出一份中文 Markdown 学习诊断报告，包含以下小节：\n\
@@ -61,6 +65,8 @@ pub struct SendChatRequest {
     pub content: String,
     pub knowledge_point: Option<String>,
     pub collection_id: Option<String>,
+    /// 论文写作等一次性生成请求不读取或写入答疑历史。
+    pub persist: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,8 +226,9 @@ pub async fn send_chat_stream(
     let collection = retrieve::normalize_collection_id(request.collection_id.as_deref());
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    let persist = request.persist.unwrap_or(true);
     tokio::spawn(async move {
-        run_chat_stream(state, user_id, content, knowledge_point, collection, tx).await;
+        run_chat_stream(state, user_id, content, knowledge_point, collection, persist, tx).await;
     });
     Ok(Sse::new(rx).keep_alive(KeepAlive::new()))
 }
@@ -245,6 +252,7 @@ async fn run_chat_stream(
     content: String,
     knowledge_point: Option<String>,
     collection: Option<String>,
+    persist: bool,
     mut tx: mpsc::Sender<Result<Event, Infallible>>,
 ) {
     let started = Instant::now();
@@ -314,7 +322,11 @@ async fn run_chat_stream(
     let citations_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".to_string());
     emit_stream_event(&mut tx, "citations", citations_json.clone()).await;
 
-    let history = load_recent_history(&state, &user_id, QA_HISTORY_LIMIT);
+    let history = if persist {
+        load_recent_history(&state, &user_id, QA_HISTORY_LIMIT)
+    } else {
+        Vec::new()
+    };
     let user_prompt = build_qa_prompt(&content, knowledge_point.as_deref(), &context, &history);
 
     if tx.is_closed() {
@@ -323,7 +335,8 @@ async fn run_chat_stream(
     }
 
     // 2) 流式生成：逐 token 推送；断开 / 超时立即停止。
-    let mut tokens = match state.generator.stream_chat(QA_SYSTEM_PROMPT, &user_prompt).await {
+    let system_prompt = if persist { QA_SYSTEM_PROMPT } else { PAPER_SYSTEM_PROMPT };
+    let mut tokens = match state.generator.stream_chat(system_prompt, &user_prompt).await {
         Ok(tokens) => tokens,
         Err(error) => {
             emit_stream_error(&mut tx, &format!("AI 生成失败：{error}")).await;
@@ -371,20 +384,24 @@ async fn run_chat_stream(
     }
 
     // 3) 落库：用户消息 + 助手回答（附引用），与 send_chat 共用同一事务函数。
-    let (user_chat_id, assistant_chat_id, now) = match persist_qa_pair(
-        &state.db,
-        &user_id,
-        &content,
-        &answer,
-        knowledge_point.as_deref(),
-        &citations_json,
-    ) {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::error!(error = %error, "failed to persist streamed ai chat");
-            emit_stream_error(&mut tx, "回答已生成但保存失败").await;
-            return;
+    let (user_chat_id, assistant_chat_id, now) = if persist {
+        match persist_qa_pair(
+            &state.db,
+            &user_id,
+            &content,
+            &answer,
+            knowledge_point.as_deref(),
+            &citations_json,
+        ) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::error!(error = %error, "failed to persist streamed ai chat");
+                emit_stream_error(&mut tx, "回答已生成但保存失败").await;
+                return;
+            }
         }
+    } else {
+        (db::new_id(), db::new_id(), db::now_iso())
     };
 
     tracing::info!(
@@ -392,7 +409,7 @@ async fn run_chat_stream(
         citations = citations.len(),
         answer_chars = answer.chars().count(),
         ms = started.elapsed().as_millis() as u64,
-        "ai chat streamed reply saved"
+        "ai chat streamed reply completed"
     );
 
     emit_stream_event(

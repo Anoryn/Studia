@@ -254,11 +254,17 @@ export interface AiChatStreamHandle {
   abort: () => void;
 }
 
+export interface AiChatStreamOptions {
+  /** 一次性写作辅助不读取或写入共享答疑历史。 */
+  persist?: boolean;
+}
+
 /** AI 答疑流式问答（POST /api/ai/chat/stream）。abort 后服务端会停止生成且不落库。 */
 export function aiChatStream(
   content: string,
   knowledgePoint: string | undefined,
   handlers: AiChatStreamHandlers,
+  options: AiChatStreamOptions = {},
 ): AiChatStreamHandle {
   const dispatch = (
     name: string | undefined,
@@ -293,7 +299,11 @@ export function aiChatStream(
 
   const stream = createSseStream({
     url: `${API_BASE}/api/ai/chat/stream`,
-    body: { content, knowledgePoint: knowledgePoint || undefined },
+    body: {
+      content,
+      knowledgePoint: knowledgePoint || undefined,
+      persist: options.persist,
+    },
     onEvent: dispatch,
     onError: (message) => {
       handlers.onError?.(message);

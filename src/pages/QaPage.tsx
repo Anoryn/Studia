@@ -184,10 +184,10 @@ export default function QaPage() {
   };
 
   return (
-    <>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+    <div className="ls-qa-page">
+      <div className="ls-qa-toolbar">
         <span className="ls-muted">最近 6 条对话会作为上下文，支持连续追问</span>
-        <div style={{ display: "flex", gap: 2 }}>
+        <div className="ls-qa-toolbar-actions">
           <Button
             variant="subtle"
             size="compact-xs"
@@ -208,23 +208,23 @@ export default function QaPage() {
       </div>
 
       {historyError && (
-        <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
+        <Alert className="ls-qa-alert" color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
           读取历史失败：{historyError}
         </Alert>
       )}
 
       {loadingHistory && messages.length === 0 ? (
-        <div style={{ display: "grid", placeItems: "center", padding: 48 }}>
+        <div className="ls-qa-loading">
           <Loader size="sm" />
         </div>
       ) : messages.length === 0 ? (
-        <div className="ls-card">
-          <div className="ls-empty" style={{ padding: "44px 16px" }}>
+        <div className="ls-card ls-qa-empty">
+          <div className="ls-empty">
             <div className="ls-empty-icon">
               <IconMessageDots size={22} stroke={1.7} />
             </div>
             <div className="ls-empty-title">向 AI 助教提问</div>
-            <div style={{ maxWidth: 440 }}>
+            <div className="ls-qa-empty-copy">
               例如「二次型正定矩阵的判定方法」「英语阅读主旨题怎么定位」。系统会先在你的知识库中检索资料，再作答并标注引用编号。
             </div>
           </div>
@@ -233,10 +233,13 @@ export default function QaPage() {
         <div className="ls-qa-list">
           {messages.map((message) =>
             message.role === "user" ? (
-              <div key={message.id} className="ls-msg ls-msg-user-row">
+              <div key={message.id} className="ls-msg ls-msg-user-row ls-qa-message ls-qa-message-user">
                 <div className="ls-bubble-user">
+                  <div className="ls-qa-message-meta">
+                    <span className="ls-qa-message-name">你</span>
+                  </div>
                   {message.knowledgePoint && (
-                    <div style={{ marginBottom: 4 }}>
+                    <div className="ls-qa-knowledge">
                       <span className="ls-chip" data-tone="brand">
                         知识点 · {message.knowledgePoint}
                       </span>
@@ -246,18 +249,27 @@ export default function QaPage() {
                 </div>
               </div>
             ) : (
-              <div key={message.id} className="ls-msg ls-msg-ai">
+              <div
+                key={message.id}
+                className="ls-msg ls-msg-ai ls-qa-message ls-qa-message-ai"
+                data-pending={message.pending || undefined}
+              >
                 <div className="ls-ai-avatar" aria-hidden>
                   <IconSparkles size={15} stroke={1.9} />
                 </div>
                 <div className="ls-ai-main">
+                  <div className="ls-qa-answer-head">
+                    <span className="ls-qa-message-name">Studia AI</span>
+                    {message.grounded === false && <span className="ls-qa-grounding">通用回答</span>}
+                    {message.pending && <span className="ls-qa-grounding is-loading">正在思考</span>}
+                  </div>
                   {message.grounded === false && (
-                    <div className="ls-muted" style={{ marginBottom: 6 }}>
+                    <div className="ls-muted ls-qa-grounding-note">
                       本次未检索到知识库资料，回答来自通用知识
                     </div>
                   )}
                   {message.pending && message.content === "" ? (
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 4 }}>
+                    <div className="ls-qa-thinking">
                       <Loader size={14} />
                       <span style={{ fontSize: 13, color: "var(--ink-2)" }}>
                         正在检索知识库并思考…
@@ -273,12 +285,12 @@ export default function QaPage() {
                         }
                       />
                       {message.pending && (
-                        <div className="ls-muted" style={{ marginTop: 6, fontSize: 12 }}>
+                        <div className="ls-muted ls-qa-message-note">
                           正在生成…
                         </div>
                       )}
                       {message.stopped && (
-                        <div className="ls-muted" style={{ marginTop: 6, fontSize: 12 }}>
+                        <div className="ls-muted ls-qa-message-note">
                           已停止生成，本次回答未保存（刷新历史后不再显示）
                         </div>
                       )}
@@ -286,7 +298,7 @@ export default function QaPage() {
                   )}
 
                   {message.citations.length > 0 && (
-                    <div style={{ marginTop: 10 }}>
+                    <div className="ls-qa-citations">
                       <button
                         type="button"
                         className="ls-act"
@@ -303,7 +315,7 @@ export default function QaPage() {
                         )}
                       </button>
                       <Collapse expanded={expandedId === message.id}>
-                        <div className="ls-stack-sm" style={{ marginTop: 8 }}>
+                        <div className="ls-stack-sm ls-qa-source-list">
                           {message.citations.map((citation) => (
                             <div key={citation.id} className="ls-source-card">
                               <span className="ls-source-num">{citation.index}</span>
@@ -328,24 +340,24 @@ export default function QaPage() {
       )}
 
       {sendError && (
-        <Alert color="red" variant="light" icon={<IconAlertCircle size={16} />}>
+        <Alert className="ls-qa-alert" color="red" variant="light" icon={<IconAlertCircle size={16} />}>
           {sendError}
         </Alert>
       )}
 
       <div className="ls-card ls-qa-composer">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div className="ls-qa-context-row">
           <TextInput
             aria-label="当前知识点（可选）"
             placeholder="当前知识点（可选），如：线性代数 · 二次型"
             value={knowledgePoint}
             onChange={(event) => setKnowledgePoint(event.currentTarget.value)}
-            style={{ flex: 1, maxWidth: 280 }}
+            className="ls-qa-context-input"
           />
         </div>
         <div className="ls-qa-composer-row">
           <Textarea
-            style={{ flex: 1 }}
+            className="ls-qa-question-input"
             autosize
             minRows={2}
             maxRows={6}
@@ -387,6 +399,6 @@ export default function QaPage() {
           )}
         </div>
       </div>
-    </>
+    </div>
   );
 }
