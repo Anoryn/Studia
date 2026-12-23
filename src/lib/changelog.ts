@@ -13,6 +13,18 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.11",
+    date: "2026-12-23",
+    title: "数据安全与同步修复",
+    summary: "修复恢复备份丢失游客会话、超大会话阻塞同步、导入期间切换模型导致向量错标等问题，并加固打卡、启动器与聊天取消逻辑。",
+    highlights: [
+      "恢复备份保留游客会话，不再清空本地游客历史",
+      "超大会话被拒后单独标记并跳过，其余会话继续上传，更新后再重试",
+      "文档导入固定同一嵌入模型，模型指纹与向量同事务保存",
+      "打卡读写原子化，PowerPoint 按可见顺序编号，聊天可随时立即停止",
+    ],
+  },
+  {
     version: "1.0.10",
     date: "2026-12-22",
     title: "全新学习界面",
