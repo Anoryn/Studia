@@ -13,6 +13,18 @@ export interface UpdateAnnouncement {
  */
 export const UPDATE_ANNOUNCEMENTS: UpdateAnnouncement[] = [
   {
+    version: "1.0.13",
+    date: "2026-12-23",
+    title: "新增「创作论文」",
+    summary: "顶栏新增创作论文入口：从提纲到定稿，在统一的写作台里完成论文草稿，草稿自动保存在本机。",
+    highlights: [
+      "顶栏新增「创作论文」入口，支持新建、筛选和管理多篇论文草稿",
+      "按论文类型（课程论文 / 毕业论文 / 开题报告等）自动生成章节提纲与建议目标字数",
+      "写作台支持增删章节、Markdown 预览、字数统计与写作进度",
+      "草稿自动保存在本机，可一键导出 Markdown，支持深色模式与窄屏布局",
+    ],
+  },
+  {
     version: "1.0.12",
     date: "2026-12-23",
     title: "数据安全与同步修复",
