@@ -302,25 +302,6 @@ impl ChunkStore {
         })
     }
 
-    /// 全部切片（重建向量索引用）：(chunk_id, collection_id, 正文)。
-    #[allow(dead_code)]
-    pub fn all_chunk_texts(&self) -> Result<Vec<(String, String, String)>> {
-        let rows = self.db.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT c.id, d.collection_id, c.text FROM chunks c JOIN documents d ON d.id = c.document_id ORDER BY c.rowid ASC",
-            )?;
-            let mapped = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()
-        })?;
-        Ok(rows)
-    }
-
     /// 分页读取切片正文（重建向量索引用，避免一次把全库正文读进内存）：
     /// 返回 `(rowid, chunk_id, collection_id, 正文)`，按 chunks.rowid 升序，`after_rowid` 为上一页最后一行。
     pub fn chunk_texts_page(
@@ -347,50 +328,10 @@ impl ChunkStore {
         Ok(rows)
     }
 
-    /// 用新模型重算的向量整体替换 `chunk_vectors`（单事务，失败回滚保留旧向量）。旧接口保留兼容测试。
-    #[allow(dead_code)]
-    pub async fn replace_all_vectors(&self, vectors: &[(String, String, Vec<f32>)]) -> Result<usize> {
-        for (chunk_id, _, vector) in vectors {
-            ensure!(
-                vector.len() == EMBEDDING_DIM,
-                "chunk `{chunk_id}` has embedding dimension {} instead of {}",
-                vector.len(),
-                EMBEDDING_DIM
-            );
-        }
-        let bytes: Vec<&[u8]> = vectors
-            .iter()
-            .map(|(_, _, vector)| bytemuck::cast_slice(vector.as_slice()))
-            .collect();
-        let now = crate::db::now_iso();
-
-        self.db.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            tx.execute("DELETE FROM chunk_vectors", [])?;
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
-                )?;
-                for ((chunk_id, collection_id, _), vector_bytes) in vectors.iter().zip(bytes.iter()) {
-                    insert.execute(params![chunk_id, collection_id, *vector_bytes])?;
-                }
-                tx.execute(
-                    "UPDATE documents SET indexed_at = ?1, embedding_dim = ?2",
-                    params![now, EMBEDDING_DIM as i64],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
-
-        self.bump_version();
-        Ok(vectors.len())
-    }
-
     /// 重建索引专用：在单个事务内按 chunk 逐个替换向量（不全局清空 `chunk_vectors`），
     /// 仅写入当前仍存在于 `chunks` 表的 chunk；重建期间新摄入文档的向量因此得以保留。
-    /// 成功后同时把所有文档标记为当前 `fingerprint`（仅在用当前配置完成全量重建时调用）。
-    /// 返回实际写入的向量条数。
+    /// 仅把本次**全部切片均完成重建**的文档标记为 `fingerprint`，避免把重建期间新增 /
+    /// 替换文档误标成旧模型指纹。返回实际写入的向量条数。
     pub async fn replace_vectors_for_chunks(
         &self,
         vectors: &[(String, String, Vec<f32>)],
@@ -413,8 +354,9 @@ impl ChunkStore {
         let written = self.db.with_conn(|conn| {
             let tx = conn.transaction()?;
             let mut written = 0usize;
+            let mut staged_per_doc: HashMap<String, usize> = HashMap::new();
             {
-                let mut exists = tx.prepare("SELECT 1 FROM chunks WHERE id = ?1 LIMIT 1")?;
+                let mut lookup = tx.prepare("SELECT document_id FROM chunks WHERE id = ?1 LIMIT 1")?;
                 let mut delete = tx.prepare("DELETE FROM chunk_vectors WHERE chunk_id = ?1")?;
                 let mut insert = tx.prepare(
                     "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
@@ -422,25 +364,128 @@ impl ChunkStore {
                 for ((chunk_id, collection_id, _), vector_bytes) in
                     vectors.iter().zip(bytes.iter())
                 {
-                    if !exists.exists(params![chunk_id])? {
+                    let document_id: Option<String> = lookup
+                        .query_row(params![chunk_id], |row| row.get(0))
+                        .optional()?;
+                    let Some(document_id) = document_id else {
                         // 重建计算期间该文档已被删除 / 覆盖：跳过，不写孤儿向量。
                         continue;
-                    }
+                    };
                     delete.execute(params![chunk_id])?;
                     insert.execute(params![chunk_id, collection_id, *vector_bytes])?;
+                    *staged_per_doc.entry(document_id).or_insert(0) += 1;
                     written += 1;
                 }
-                tx.execute(
-                    "UPDATE documents SET indexed_at = ?1, embedding_dim = ?2, embed_model = ?3",
-                    params![now, EMBEDDING_DIM as i64, fingerprint],
-                )?;
             }
+            update_rebuilt_documents(&tx, &staged_per_doc, fingerprint, &now)?;
             tx.commit()?;
             Ok(written)
         })?;
 
         self.bump_version();
         Ok(written)
+    }
+
+    /// 重建索引分批临时落盘：在写连接上创建 TEMP 表，避免全库向量常驻内存。
+    pub fn begin_reindex_staging(&self) -> Result<()> {
+        self.db.with_conn(|conn| {
+            // 临时表落盘而非常驻内存，避免大规模重建时向量占用成百 MiB 内存。
+            let _ = conn.pragma_update(None, "temp_store", "FILE");
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS temp.reindex_vectors_staging;
+                 CREATE TEMP TABLE reindex_vectors_staging (
+                     chunk_id     TEXT PRIMARY KEY,
+                     collection_id TEXT NOT NULL,
+                     embedding    BLOB NOT NULL
+                 );",
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 把一批向量写入临时表（每批独立小事务，内存占用与批大小成正比）。
+    pub fn append_reindex_staging(&self, vectors: &[(String, String, Vec<f32>)]) -> Result<()> {
+        for (chunk_id, _, vector) in vectors {
+            ensure!(
+                vector.len() == EMBEDDING_DIM,
+                "chunk `{chunk_id}` has embedding dimension {} instead of {}",
+                vector.len(),
+                EMBEDDING_DIM
+            );
+        }
+        let bytes: Vec<&[u8]> = vectors
+            .iter()
+            .map(|(_, _, vector)| bytemuck::cast_slice(vector.as_slice()))
+            .collect();
+        self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR REPLACE INTO temp.reindex_vectors_staging \
+                     (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
+                )?;
+                for ((chunk_id, collection_id, _), vector_bytes) in vectors.iter().zip(bytes.iter())
+                {
+                    insert.execute(params![chunk_id, collection_id, *vector_bytes])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// 全部批次完成后，在单事务内把临时表向量切换到 `chunk_vectors` 并更新文档指纹；
+    /// 任一步失败整体回滚，旧向量保持不变。返回实际写入的向量条数。
+    pub async fn commit_reindex_staging(&self, fingerprint: &str) -> Result<usize> {
+        let now = crate::db::now_iso();
+        let written = self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut written = 0usize;
+            let mut staged_per_doc: HashMap<String, usize> = HashMap::new();
+            {
+                let mut staged_rows = tx.prepare(
+                    "SELECT chunk_id, collection_id, embedding FROM temp.reindex_vectors_staging",
+                )?;
+                let mut staged = staged_rows.query([])?;
+                let mut lookup = tx.prepare("SELECT document_id FROM chunks WHERE id = ?1 LIMIT 1")?;
+                let mut delete = tx.prepare("DELETE FROM chunk_vectors WHERE chunk_id = ?1")?;
+                let mut insert = tx.prepare(
+                    "INSERT INTO chunk_vectors (chunk_id, collection_id, embedding) VALUES (?1, ?2, ?3)",
+                )?;
+                while let Some(row) = staged.next()? {
+                    let chunk_id: String = row.get(0)?;
+                    let collection_id: String = row.get(1)?;
+                    let embedding: Vec<u8> = row.get(2)?;
+                    let document_id: Option<String> = lookup
+                        .query_row(params![chunk_id], |row| row.get(0))
+                        .optional()?;
+                    let Some(document_id) = document_id else {
+                        continue;
+                    };
+                    delete.execute(params![chunk_id])?;
+                    insert.execute(params![chunk_id, collection_id, embedding])?;
+                    *staged_per_doc.entry(document_id).or_insert(0) += 1;
+                    written += 1;
+                }
+            }
+            update_rebuilt_documents(&tx, &staged_per_doc, fingerprint, &now)?;
+            tx.commit()?;
+            conn.execute("DROP TABLE IF EXISTS temp.reindex_vectors_staging", [])?;
+            let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+            Ok(written)
+        })?;
+
+        self.bump_version();
+        Ok(written)
+    }
+
+    /// 重建失败 / 取消时清理写连接上的临时表。
+    pub fn abort_reindex_staging(&self) {
+        let _ = self.db.with_conn(|conn| {
+            conn.execute("DROP TABLE IF EXISTS temp.reindex_vectors_staging", [])?;
+            let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+            Ok(())
+        });
     }
 
     /// 向量检索：sqlite-vec `vec0` KNN（L2），返回按距离升序的 chunk 与对应距离。
@@ -788,6 +833,30 @@ fn insert_records_in_tx(
     Ok(())
 }
 
+/// 仅当某文档的全部切片都被本次重建写入时，才更新其模型指纹与索引时间；
+/// 重建期间新增 / 替换的切片不属于本次重建，保持摄入时写入的指纹，避免指纹与实际向量不一致。
+fn update_rebuilt_documents(
+    tx: &rusqlite::Transaction<'_>,
+    staged_per_doc: &HashMap<String, usize>,
+    fingerprint: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let mut update_doc = tx.prepare(
+        "UPDATE documents SET indexed_at = ?1, embedding_dim = ?2, embed_model = ?3 \
+         WHERE id = ?4 AND (SELECT COUNT(*) FROM chunks WHERE document_id = ?4) = ?5",
+    )?;
+    for (document_id, staged_count) in staged_per_doc {
+        update_doc.execute(params![
+            now,
+            EMBEDDING_DIM as i64,
+            fingerprint,
+            document_id,
+            *staged_count as i64
+        ])?;
+    }
+    Ok(())
+}
+
 /// 在给定事务内删除满足条件的文档（含其 chunks 与 vec0 向量），返回删除的片段数。
 /// 顺序：先删向量（虚表不参与外键），再删 documents（chunks 由外键级联删除）。
 /// 不在此处 commit —— 由调用方决定事务边界，便于「删旧 + 写新」合并为单事务。
@@ -903,7 +972,7 @@ mod tests {
     }
 
     /// 建独立临时库；`TestDir` 离开作用域自动删除（`dir` 声明在前，`store` 先析构再删目录）。
-    async fn temp_store(tag: &str) -> (TestDir, ChunkStore) {
+    pub(super) async fn temp_store(tag: &str) -> (TestDir, ChunkStore) {
         let dir = TestDir::new(tag);
         let store = ChunkStore::connect(dir.join("chunks.db").to_str().unwrap())
             .await
@@ -911,7 +980,7 @@ mod tests {
         (dir, store)
     }
 
-    fn record(id: &str, source: &str) -> ChunkRecord {
+    pub(super) fn record(id: &str, source: &str) -> ChunkRecord {
         record_in(id, source, DEFAULT_COLLECTION_ID)
     }
 
@@ -1488,6 +1557,7 @@ mod tests {
 #[cfg(test)]
 mod kb_maintenance_tests {
     use super::*;
+    use super::tests::{record, temp_store};
     use crate::test_util::TestDir;
 
     fn unit_vector(index: usize, value: f32) -> Vec<f32> {
@@ -1543,12 +1613,12 @@ mod kb_maintenance_tests {
             .expect("read metadata");
         assert_eq!((sha.as_str(), size, mime.as_str()), ("abc123", 2048, "text/markdown"));
 
-        // 全量切片清单（重建索引入口）
-        let chunks = store.all_chunk_texts().expect("all chunks");
+        // 分页读取切片清单（重建索引入口）
+        let chunks = store.chunk_texts_page(0, 256).expect("chunk page");
         assert_eq!(chunks.len(), 2);
-        assert!(chunks
-            .iter()
-            .any(|(id, cid, text)| id == "c-1" && cid == DEFAULT_COLLECTION_ID && text == "第一章 正文"));
+        assert!(chunks.iter().any(|(_, id, cid, text)| {
+            id == "c-1" && cid == DEFAULT_COLLECTION_ID && text == "第一章 正文"
+        }));
 
         // 替换向量前：查询 [1,0,...] 最近的是 c-1（向量相同，距离 0）
         let query = unit_vector(0, 1.0);
@@ -1559,10 +1629,13 @@ mod kb_maintenance_tests {
         assert_eq!(before[0].id, "c-1");
 
         let replaced = store
-            .replace_all_vectors(&[
-                ("c-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 9.0)),
-                ("c-2".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 0.5)),
-            ])
+            .replace_vectors_for_chunks(
+                &[
+                    ("c-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 9.0)),
+                    ("c-2".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 0.5)),
+                ],
+                "model-b",
+            )
             .await
             .expect("replace vectors");
         assert_eq!(replaced, 2);
@@ -1575,5 +1648,150 @@ mod kb_maintenance_tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].id, "c-2");
         assert_eq!(after[1].id, "c-1");
+
+        let model: String = store
+            .db
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT embed_model FROM documents WHERE source = 'notes.md' AND collection_id = ?1",
+                    params![DEFAULT_COLLECTION_ID],
+                    |row| row.get(0),
+                )
+            })
+            .expect("read embed_model");
+        assert_eq!(model, "model-b");
+    }
+
+    fn embed_model_of(store: &ChunkStore, source: &str) -> Option<String> {
+        store
+            .db
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT embed_model FROM documents WHERE source = ?1 AND collection_id = ?2",
+                    params![source, DEFAULT_COLLECTION_ID],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .expect("read embed_model")
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn replace_vectors_for_chunks_only_marks_fully_rebuilt_documents() {
+        let (dir, store) = temp_store("kb_selective_fingerprint").await;
+        store
+            .append(&[
+                record("a-1", "a.md"),
+                record("a-2", "a.md"),
+                record("b-1", "b.md"),
+            ])
+            .await
+            .expect("append");
+
+        // 模拟重建期间 a.md 新增了一块（由摄入写入 model-b 向量），本轮重建仅覆盖 a-1/a-2 与 b-1。
+        store
+            .append(&[record("a-3", "a.md")])
+            .await
+            .expect("append during reindex");
+        let written = store
+            .replace_vectors_for_chunks(
+                &[
+                    ("a-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 2.0)),
+                    ("a-2".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 2.0)),
+                    ("b-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 2.0)),
+                    ("gone-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 2.0)),
+                ],
+                "model-a",
+            )
+            .await
+            .expect("replace_vectors_for_chunks");
+        assert_eq!(written, 3, "已删除的 chunk 不应写入孤儿向量");
+        assert_eq!(embed_model_of(&store, "b.md").as_deref(), Some("model-a"));
+        assert_eq!(
+            embed_model_of(&store, "a.md"),
+            None,
+            "a.md 有新切片未参与本轮重建，不得被错标为 model-a"
+        );
+
+        let missing: i64 = store
+            .db
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM chunk_vectors WHERE chunk_id = 'gone-1'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("count orphan vectors");
+        assert_eq!(missing, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reindex_staging_commits_in_one_transaction_and_cleans_temp_table() {
+        let (dir, store) = temp_store("kb_reindex_staging").await;
+        store
+            .append(&[record("s-1", "doc.md"), record("s-2", "doc.md")])
+            .await
+            .expect("append");
+
+        store.begin_reindex_staging().expect("begin staging");
+        store
+            .append_reindex_staging(&[
+                ("s-1".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 7.0)),
+            ])
+            .expect("append batch 1");
+        store
+            .append_reindex_staging(&[
+                ("s-2".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 0.25)),
+                ("ghost".to_string(), DEFAULT_COLLECTION_ID.to_string(), unit_vector(0, 1.0)),
+            ])
+            .expect("append batch 2");
+
+        let written = store
+            .commit_reindex_staging("staging-fp")
+            .await
+            .expect("commit staging");
+        assert_eq!(written, 2);
+        assert_eq!(embed_model_of(&store, "doc.md").as_deref(), Some("staging-fp"));
+
+        let (hits, _) = store
+            .vector_search_with_distance(&unit_vector(0, 1.0), 5, None)
+            .await
+            .expect("search");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "s-2");
+
+        let temp_rows: i64 = store
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'reindex_vectors_staging'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("check temp table");
+        assert_eq!(temp_rows, 0, "提交后临时表应清理");
+
+        // 中止路径同样清理临时表。
+        store.begin_reindex_staging().expect("begin staging again");
+        store
+            .append_reindex_staging(&[(
+                "s-1".to_string(),
+                DEFAULT_COLLECTION_ID.to_string(),
+                unit_vector(0, 99.0),
+            )])
+            .expect("append staging");
+        store.abort_reindex_staging();
+        let (after_abort, _) = store
+            .vector_search_with_distance(&unit_vector(0, 1.0), 5, None)
+            .await
+            .expect("search after abort");
+        assert_eq!(after_abort[1].id, "s-1", "中止不应改写线上向量");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

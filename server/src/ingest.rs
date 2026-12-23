@@ -10,6 +10,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+
 use axum::{
     extract::{Path as AxumPath, State},
     Json,
@@ -184,9 +186,6 @@ pub struct IngestResponse {
     pub files: Option<Vec<FileSummary>>,
     /// 摄入前确实删掉了同 `source` 的旧片段。
     pub replaced: bool,
-    /// 删除旧片段失败时的告警；正常情况省略该字段（不输出 `null`）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
     /// 解析失败被跳过的文件（不中断批次）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed_files: Vec<FailedFile>,
@@ -210,7 +209,6 @@ pub struct FileSummary {
 struct FileOutcome {
     summary: FileSummary,
     replaced: bool,
-    warning: Option<String>,
 }
 
 enum FileResult {
@@ -249,7 +247,66 @@ impl From<AppError> for IngestError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplaceOutcome {
     replaced: bool,
-    warning: Option<String>,
+}
+
+/// 所有摄入与重建入口的全局写协调读锁：彼此可并发，恢复备份时独占写锁。
+pub(crate) static WRITE_COORDINATION: OnceLock<Arc<tokio::sync::RwLock<()>>> = OnceLock::new();
+/// 恢复备份进行中：阻止新的导入 / 重建请求进入。
+static RESTORE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn write_coordination() -> &'static Arc<tokio::sync::RwLock<()>> {
+    WRITE_COORDINATION.get_or_init(|| Arc::new(tokio::sync::RwLock::new(())))
+}
+
+/// 摄入 / 重建入口获取读锁；恢复已开始或正在等待写锁时立即拒绝新请求。
+pub(crate) fn acquire_ingest_read_guard() -> Result<OwnedRwLockReadGuard<()>, AppError> {
+    if RESTORE_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err(AppError::bad_request("数据库恢复中，请稍后再试"));
+    }
+    write_coordination()
+        .clone()
+        .try_read_owned()
+        .map_err(|_| AppError::bad_request("数据库恢复中，请稍后再试"))
+}
+
+/// 恢复中标记的 RAII 守卫：即使等待写锁的 future 被取消 / 丢弃，标记也会被清除。
+struct RestoreInProgressGuard;
+
+impl RestoreInProgressGuard {
+    fn new() -> Self {
+        RESTORE_IN_PROGRESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RestoreInProgressGuard {
+    fn drop(&mut self) {
+        RESTORE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 恢复备份独占写守卫：标记恢复中 → 取消所有在途后台导入 → 等待在途写入 / 重建收尾。
+/// 不持有其他锁等待同一锁，避免死锁；守卫 drop 时先释放写锁再清除恢复中标记。
+pub(crate) async fn acquire_restore_write_guard() -> Result<RestoreWriteGuard, AppError> {
+    let in_progress = RestoreInProgressGuard::new();
+    cancel_all_ingest_jobs();
+    let guard = write_coordination().clone().write_owned().await;
+    Ok(RestoreWriteGuard {
+        guard: Some(guard),
+        _in_progress: in_progress,
+    })
+}
+
+pub(crate) struct RestoreWriteGuard {
+    guard: Option<OwnedRwLockWriteGuard<()>>,
+    // 字段声明顺序决定 drop 顺序：先释放写锁，再清除 RESTORE_IN_PROGRESS。
+    _in_progress: RestoreInProgressGuard,
+}
+
+impl Drop for RestoreWriteGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+    }
 }
 
 pub async fn ingest(
@@ -257,6 +314,7 @@ pub async fn ingest(
     State(state): State<AppState>,
     Json(request): Json<IngestRequest>,
 ) -> Result<Json<IngestResponse>, AppError> {
+    let _write_guard = acquire_ingest_read_guard()?;
     if request.file_path.trim().is_empty() {
         return Err(AppError::bad_request("`file_path` must not be empty"));
     }
@@ -291,7 +349,6 @@ pub async fn ingest(
     let mut total = 0usize;
     let mut summaries = Vec::with_capacity(targets.len());
     let mut replaced = false;
-    let mut warnings: Vec<String> = Vec::new();
     let mut failed_files: Vec<FailedFile> = Vec::new();
     let mut completed: Vec<String> = Vec::new();
 
@@ -300,9 +357,6 @@ pub async fn ingest(
             Ok(FileResult::Success(outcome)) => {
                 total += outcome.summary.chunks;
                 replaced |= outcome.replaced;
-                if let Some(warning) = outcome.warning {
-                    warnings.push(warning);
-                }
                 completed.push(outcome.summary.source.clone());
                 summaries.push(outcome.summary);
             }
@@ -353,7 +407,6 @@ pub async fn ingest(
         collection_id,
         files: is_directory.then_some(summaries),
         replaced,
-        warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
         failed_files,
         completed,
     }))
@@ -698,7 +751,6 @@ async fn ingest_file(
             chunks: records.len(),
         },
         replaced: outcome.replaced,
-        warning: outcome.warning,
     }))
 }
 
@@ -723,7 +775,6 @@ pub struct IngestJobView {
     pub indexed_chunks: usize,
     pub completed: Vec<String>,
     pub failed_files: Vec<FailedFile>,
-    pub warning: Option<String>,
     pub error: Option<String>,
     pub chunks: usize,
     pub source: String,
@@ -750,7 +801,6 @@ impl IngestJob {
                 indexed_chunks: 0,
                 completed: Vec::new(),
                 failed_files: Vec::new(),
-                warning: None,
                 error: None,
                 chunks: 0,
                 source: String::new(),
@@ -783,6 +833,8 @@ pub async fn start_ingest_job(
     State(state): State<AppState>,
     Json(request): Json<IngestRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // 读锁由后台任务全程持有：恢复备份取消 / 等待任务结束后才可取写锁覆盖数据库。
+    let write_guard = acquire_ingest_read_guard()?;
     if request.file_path.trim().is_empty() {
         return Err(AppError::bad_request("`file_path` must not be empty"));
     }
@@ -812,6 +864,13 @@ pub async fn start_ingest_job(
 
     let id = crate::db::new_id();
     let job = Arc::new(IngestJob::new(&id, &collection_id, targets.len()));
+    if is_directory {
+        // 目录任务一开始就标记目录来源：即使所有文件解析失败而提前结束，
+        // 前端仍能把 failed_files.source 正确拼回原始绝对路径，只重试失败项。
+        job.update(|view| {
+            view.source = format!("{}/", default_source(&path));
+        });
+    }
     {
         let mut registry = job_registry()
             .lock()
@@ -836,10 +895,26 @@ pub async fn start_ingest_job(
 
     let spawned_job = job.clone();
     tokio::spawn(async move {
+        let _write_guard = write_guard;
         run_ingest_job(state, spawned_job, targets, collection_id, is_directory, path).await;
     });
 
     Ok(Json(serde_json::json!({ "id": id })))
+}
+
+/// 取消所有在途后台导入任务（恢复备份前调用，避免长时间等待大文件解析/嵌入）。
+pub(crate) fn cancel_all_ingest_jobs() {
+    let Ok(registry) = job_registry().lock() else {
+        return;
+    };
+    for job in registry.values() {
+        job.cancel.store(true, Ordering::Relaxed);
+        job.update(|view| {
+            if view.status == "running" || view.status == "cancelling" {
+                view.status = "cancelling".to_string();
+            }
+        });
+    }
 }
 
 pub async fn get_ingest_job(
@@ -901,7 +976,6 @@ async fn run_ingest_job(
     let total_files = targets.len();
     let mut total = 0usize;
     let mut summaries: Vec<FileSummary> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
     let mut failed_files: Vec<FailedFile> = Vec::new();
     let mut completed: Vec<String> = Vec::new();
 
@@ -932,9 +1006,6 @@ async fn run_ingest_job(
         match ingest_file(&state, target, target_source, &collection_id, &hooks).await {
             Ok(FileResult::Success(outcome)) => {
                 total += outcome.summary.chunks;
-                if let Some(warning) = outcome.warning {
-                    warnings.push(warning);
-                }
                 completed.push(outcome.summary.source.clone());
                 let summary_source = outcome.summary.source.clone();
                 let summary_chunks = outcome.summary.chunks;
@@ -1000,8 +1071,6 @@ async fn run_ingest_job(
             .map(|summary| summary.source.clone())
             .unwrap_or_default()
     };
-    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-
     job.update(|view| {
         view.status = "done".to_string();
         view.current_file = None;
@@ -1010,7 +1079,6 @@ async fn run_ingest_job(
         view.finished_files = total_files;
         view.chunks = total;
         view.source = source;
-        view.warning = warning;
     });
     tracing::info!(
         chunks = total,
@@ -1488,7 +1556,8 @@ fn normalize_pdf_text(text: &str) -> String {
 }
 
 /// 按「集合 + source」覆盖写入：删旧与写新在同一个事务内完成。
-/// 任一步失败整体回滚，避免「删旧成功、写新失败」导致旧数据永久丢失。
+/// 任一步失败整体回滚，避免「删旧成功、写新失败」导致旧数据永久丢失；错误向上传播，
+/// 绝不把写入失败伪装成成功告警。
 async fn replace_source(
     store: &ChunkStore,
     source: &str,
@@ -1497,50 +1566,60 @@ async fn replace_source(
 ) -> Result<ReplaceOutcome, AppError> {
     let deleted = store
         .replace_in_collection(source, collection_id, records)
-        .await;
-    let (replaced, warning) = classify_delete_result(source, deleted);
-
-    if let Some(message) = &warning {
-        tracing::warn!(source = %source, collection = %collection_id, "{message}");
-    }
-
-    Ok(ReplaceOutcome { replaced, warning })
-}
-
-/// 抽成纯函数以便单测失败分支（LanceDB `delete` 失败无法在测试里稳定触发）。
-fn classify_delete_result(
-    source: &str,
-    result: Result<usize, anyhow::Error>,
-) -> (bool, Option<String>) {
-    match result {
-        // `Ok(0)` = 表不存在 / 该 source 一条都没有 → 没有旧片段可删，不是覆盖。
-        Ok(deleted) => (deleted > 0, None),
-        Err(error) => (
-            false,
-            Some(format!(
-                "旧片段删除失败，可能存在重复（source: {source}）：{error:#}"
-            )),
-        ),
-    }
+        .await
+        .map_err(AppError::internal)?;
+    Ok(ReplaceOutcome {
+        replaced: deleted > 0,
+    })
 }
 
 /// 并发重建保护：同一时刻只允许一个全量重建任务在跑。
 static REINDEX_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-/// `POST /api/kb/reindex`：用当前嵌入模型重新向量化全部切片并替换向量表。
+/// 重建临时向量表的失败清理守卫：未提交成功时删除 TEMP 表，避免残留占用连接资源。
+struct ReindexStagingGuard {
+    store: ChunkStore,
+    committed: bool,
+}
+
+impl Drop for ReindexStagingGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store.abort_reindex_staging();
+        }
+    }
+}
+
+/// `POST /api/kb/reindex`：用本次固定的嵌入配置重新向量化全部切片并替换向量表。
 /// 换过嵌入模型（同维度）后调用；不同维度会被 `embed_batch` 的维度校验直接拒绝。
 pub async fn reindex_vectors(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let _write_guard = acquire_ingest_read_guard()?;
     let lock = REINDEX_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _reindex_guard = match lock.try_lock() {
         Ok(guard) => guard,
         Err(_) => return Err(AppError::bad_request("向量索引重建正在进行中，请稍后再试")),
     };
 
-    let fingerprint = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
-    let mut vectors: Vec<(String, String, Vec<f32>)> = Vec::new();
+    // 固定本次重建的嵌入配置与指纹，避免共享 Embedder 热更新导致向量与指纹不一致。
+    let embed_cfg = state.configs.snapshot().embed.clone();
+    let fingerprint = crate::settings::embed_fingerprint(&embed_cfg);
+    let embedder = crate::embedder::Embedder::with_api_key(
+        &embed_cfg.base_url,
+        &embed_cfg.model,
+        &embed_cfg.api_key,
+    )
+    .map_err(AppError::internal)?;
+    state
+        .store
+        .begin_reindex_staging()
+        .map_err(AppError::internal)?;
+    let mut staging = ReindexStagingGuard {
+        store: (*state.store).clone(),
+        committed: false,
+    };
 
     const EMBED_BATCH_SIZE: usize = 8;
     const TEXT_PAGE_SIZE: usize = 256;
@@ -1556,7 +1635,7 @@ pub async fn reindex_vectors(
         after_rowid = last.0;
         for batch in page.chunks(EMBED_BATCH_SIZE) {
             let texts: Vec<String> = batch.iter().map(|(_, _, _, text)| text.clone()).collect();
-            let embedded = state.embedder.embed_batch(&texts).await.map_err(|error| {
+            let embedded = embedder.embed_batch(&texts).await.map_err(|error| {
                 AppError::upstream(format!("重建向量索引失败（嵌入服务）：{error:#}"))
             })?;
             if embedded.len() != texts.len() {
@@ -1566,19 +1645,29 @@ pub async fn reindex_vectors(
                     texts.len()
                 )));
             }
-            for ((_, chunk_id, collection_id, _), vector) in batch.iter().zip(embedded) {
-                vectors.push((chunk_id.clone(), collection_id.clone(), vector));
-            }
+            // 仅当前批次的向量驻留内存，分批落盘到写连接的 TEMP 表。
+            let staged: Vec<(String, String, Vec<f32>)> = batch
+                .iter()
+                .zip(embedded)
+                .map(|((_, chunk_id, collection_id, _), vector)| {
+                    (chunk_id.clone(), collection_id.clone(), vector)
+                })
+                .collect();
+            state
+                .store
+                .append_reindex_staging(&staged)
+                .map_err(AppError::internal)?;
         }
     }
 
-    // 单事务按 chunk 逐个替换（仅写仍存在的 chunk），并统一更新文档级模型指纹。
+    // 全部批次完成后在单事务中切换向量、更新实际重建文档的模型指纹；失败整体回滚。
     let count = state
         .store
-        .replace_vectors_for_chunks(&vectors, &fingerprint)
+        .commit_reindex_staging(&fingerprint)
         .await
         .map_err(AppError::internal)?;
-    crate::settings::mark_embed_fingerprint(&state);
+    staging.committed = true;
+    crate::settings::mark_embed_fingerprint_with(&state, &fingerprint);
     tracing::info!(chunks = count, "knowledge base vectors re-indexed");
 
     Ok(Json(serde_json::json!({
@@ -1751,7 +1840,6 @@ mod tests {
         .await
         .expect("first replace failed");
         assert!(!first.replaced, "空库首次摄入不应算覆盖");
-        assert!(first.warning.is_none());
 
         let second = replace_default(
             &store,
@@ -1765,7 +1853,6 @@ mod tests {
         .await
         .expect("second replace failed");
         assert!(second.replaced, "二次摄入同一 source 应为覆盖");
-        assert!(second.warning.is_none());
 
         assert_eq!(store.count_all().await.unwrap(), 3, "总行数不应累加");
         assert_single_source(&store, "sample.md", 3).await;
@@ -1782,7 +1869,6 @@ mod tests {
             .expect("replace failed");
 
         assert!(!outcome.replaced, "空库没有旧片段可删");
-        assert!(outcome.warning.is_none());
         assert_eq!(store.count_all().await.unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1895,43 +1981,38 @@ mod tests {
             .expect("replace failed");
 
         assert!(outcome.replaced);
-        assert!(outcome.warning.is_none(), "转义失效会导致删除失败并带出告警");
         assert_single_source(&store, "it's.md", 1).await;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
 
-    /// `delete` 失败无法稳定触发，直接喂 `Err` 给纯函数 `classify_delete_result`。
-    #[test]
-    fn delete_failure_yields_warning_and_not_replaced() {
-        let (replaced, warning) = classify_delete_result(
-            "sample.md",
-            Err(anyhow::anyhow!("simulated lancedb delete failure")),
+    /// 写入事务失败必须直接向上返回错误，不能转成 warning 后宣称成功，且旧片段不能丢。
+    #[tokio::test]
+    async fn replace_source_propagates_transaction_failure_and_keeps_old_chunks() {
+        let (dir, store) = temp_store("ingest_replace_failure").await;
+        replace_default(&store, "sample.md", &[record("old-1", "sample.md")])
+            .await
+            .expect("initial replace failed");
+
+        // 两条新切片共用同一 id：事务内第二条 INSERT 违反主键，旧片段随事务回滚保留。
+        let dup = [record("new-1", "sample.md"), record("new-1", "sample.md")];
+        let error = replace_default(&store, "sample.md", &dup)
+            .await
+            .expect_err("写入失败必须返回 Err，而不是 warning + Ok");
+        assert!(matches!(error, AppError::Internal(_)), "应传播内部写入错误：{error:?}");
+
+        assert_single_source(&store, "sample.md", 1).await;
+        assert_eq!(
+            store.load_all(None).await.unwrap()[0].id,
+            "old-1",
+            "失败后旧切片必须保留"
         );
 
-        assert!(!replaced, "删除失败不能宣称覆盖成功");
-        let warning = warning.expect("删除失败必须带出告警");
-        assert!(warning.contains("旧片段删除失败"), "告警文案：{warning}");
-        assert!(warning.contains("sample.md"), "告警应带上 source：{warning}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn zero_deleted_rows_is_not_a_replacement() {
-        let (replaced, warning) = classify_delete_result("ghost.md", Ok(0));
-        assert!(!replaced);
-        assert!(warning.is_none());
-    }
-
-    #[test]
-    fn deleted_rows_mark_replacement() {
-        let (replaced, warning) = classify_delete_result("sample.md", Ok(3));
-        assert!(replaced);
-        assert!(warning.is_none());
-    }
-
-
-    /// `warning` / `files` / `completed` 无值时必须省略（不是 `null`），前端可选字段才成立。
+    /// `files` / `completed` 无值时必须省略（不是 `null`），前端可选字段才成立。
     #[test]
     fn ingest_response_serializes_replaced_and_omits_absent_fields() {
         let response = IngestResponse {
@@ -1940,7 +2021,6 @@ mod tests {
             collection_id: "default".to_string(),
             files: None,
             replaced: true,
-            warning: None,
             failed_files: vec![],
             completed: vec![],
         };
@@ -1963,25 +2043,6 @@ mod tests {
     }
 
     #[test]
-    fn ingest_response_serializes_warning_when_present() {
-        let response = IngestResponse {
-            chunks: 2,
-            source: "sample.md".to_string(),
-            collection_id: "default".to_string(),
-            files: None,
-            replaced: false,
-            warning: Some("旧片段删除失败，可能存在重复".to_string()),
-            failed_files: vec![],
-            completed: vec![],
-        };
-
-        let json = serde_json::to_value(&response).expect("serialize failed");
-
-        assert_eq!(json["replaced"], false);
-        assert_eq!(json["warning"], "旧片段删除失败，可能存在重复");
-    }
-
-    #[test]
     fn ingest_response_serializes_failed_files_when_present() {
         let response = IngestResponse {
             chunks: 1,
@@ -1989,7 +2050,6 @@ mod tests {
             collection_id: "default".to_string(),
             files: None,
             replaced: false,
-            warning: None,
             failed_files: vec![FailedFile {
                 source: "broken.pdf".to_string(),
                 error: "PDF 解析失败：invalid PDF".to_string(),
@@ -2352,6 +2412,194 @@ mod tests {
         let resolved = crate::store::normalize_collection_id(None)
             .unwrap_or_else(|| crate::store::DEFAULT_COLLECTION_ID.to_string());
         assert_eq!(resolved, "default");
+    }
+
+    /// 极简 OpenAI 兼容嵌入桩：按请求里的 model 返回不同常向量，供离线测试重建索引。
+    async fn spawn_embedding_stub() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    let mut data = Vec::new();
+                    let (body_start, content_len) = loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return; };
+                        if n == 0 {
+                            return;
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if data.len() >= pos + 4 + len {
+                                break (pos + 4, len);
+                            }
+                        }
+                    };
+                    let body =
+                        String::from_utf8_lossy(&data[body_start..body_start + content_len]);
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&body) else {
+                        return;
+                    };
+                    let count = request
+                        .get("input")
+                        .and_then(|input| {
+                            input
+                                .as_array()
+                                .map(Vec::len)
+                                .or_else(|| input.as_str().map(|_| 1))
+                        })
+                        .unwrap_or(0);
+                    let model = request
+                        .get("model")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let mut embedding = vec![0.0_f32; EMBEDDING_DIM];
+                    embedding[0] = if model == "model-a" { 1.0 } else { 9.0 };
+                    let items: Vec<serde_json::Value> = (0..count)
+                        .map(|index| serde_json::json!({ "index": index, "embedding": embedding }))
+                        .collect();
+                    let response = serde_json::json!({ "data": items }).to_string();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    /// 重建使用本次固定的嵌入配置与指纹，而非共享 Embedder 的热更新配置。
+    #[tokio::test]
+    async fn reindex_vectors_pins_embed_config_and_fingerprint() {
+        let (base_url, stub) = spawn_embedding_stub().await;
+        let (dir, store) = temp_store("ingest_reindex_pinned").await;
+        store
+            .append(&[record("p-1", "a.md"), record("p-2", "b.md")])
+            .await
+            .expect("append");
+        let state = test_state(store);
+        let mut cfg = state.configs.snapshot();
+        cfg.embed.base_url = base_url.clone();
+        cfg.embed.model = "model-a".to_string();
+        state.configs.replace(cfg);
+        let fp_a = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+
+        let response = reindex_vectors(test_auth(), axum::extract::State(state.clone()))
+            .await
+            .expect("reindex model-a");
+        assert_eq!(response.0["chunks"], 2);
+
+        let global_fp: String = state
+            .db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1",
+                    [crate::settings::SETTINGS_KEY_KB_FINGERPRINT],
+                    |row| row.get(0),
+                )
+            })
+            .expect("global fingerprint");
+        assert_eq!(global_fp, fp_a);
+
+        let summary = state
+            .store
+            .embed_fingerprint_summary(&fp_a)
+            .expect("summary");
+        assert_eq!(summary.total_documents, 2);
+        assert_eq!(summary.mismatched_documents, 0, "两份文档都应标记为 model-a");
+        let (hits, distances) = state
+            .store
+            .vector_search_with_distance(&unit_vector(0, 1.0), 5, None)
+            .await
+            .expect("search");
+        assert_eq!(hits.len(), 2);
+        assert!(distances.iter().all(|d| *d <= 1e-6), "向量应来自 model-a");
+
+        // 切换配置后不重建 → 文档指纹仍是 A，判定为过期；重建后统一切到 B。
+        let mut cfg_b = state.configs.snapshot();
+        cfg_b.embed.model = "model-b".to_string();
+        state.configs.replace(cfg_b);
+        let fp_b = crate::settings::embed_fingerprint(&state.configs.snapshot().embed);
+        assert_eq!(
+            state
+                .store
+                .embed_fingerprint_summary(&fp_b)
+                .unwrap()
+                .mismatched_documents,
+            2
+        );
+        let response = reindex_vectors(test_auth(), axum::extract::State(state.clone()))
+            .await
+            .expect("reindex model-b");
+        assert_eq!(response.0["chunks"], 2);
+        assert_eq!(
+            state
+                .store
+                .embed_fingerprint_summary(&fp_b)
+                .unwrap()
+                .mismatched_documents,
+            0
+        );
+        let (hits, distances) = state
+            .store
+            .vector_search_with_distance(&unit_vector(0, 9.0), 5, None)
+            .await
+            .expect("search model-b");
+        assert_eq!(hits.len(), 2);
+        assert!(distances.iter().all(|d| *d <= 1e-6), "向量应来自 model-b");
+
+        stub.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unit_vector(index: usize, value: f32) -> Vec<f32> {
+        let mut vector = vec![0.0_f32; EMBEDDING_DIM];
+        vector[index] = value;
+        vector
+    }
+
+    #[tokio::test]
+    async fn write_coordination_blocks_restore_while_writer_holds_lock() {
+        let guard = write_coordination().clone().try_read_owned().unwrap();
+        assert!(
+            write_coordination().try_write().is_err(),
+            "有摄入读锁时恢复写锁不可进入"
+        );
+        drop(guard);
+        let writer = write_coordination().clone().write_owned().await;
+        assert!(
+            write_coordination().clone().try_read_owned().is_err(),
+            "恢复写锁持有期间新摄入应被拒绝"
+        );
+        drop(writer);
+    }
+
+    #[test]
+    fn cancel_all_ingest_jobs_marks_running_jobs_cancelling() {
+        let job = Arc::new(IngestJob::new("coord-test", "default", 1));
+        {
+            job_registry()
+                .lock()
+                .unwrap()
+                .insert("coord-test".to_string(), job.clone());
+        }
+        cancel_all_ingest_jobs();
+        assert!(job.cancel.load(Ordering::Relaxed));
+        assert_eq!(job.snapshot().status, "cancelling");
+        job_registry().lock().unwrap().remove("coord-test");
     }
 }
 

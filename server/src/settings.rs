@@ -33,10 +33,16 @@ pub fn embed_fingerprint(cfg: &ServiceConfig) -> String {
     )
 }
 
-/// 把当前嵌入配置指纹写入 `app_settings`（全量重建索引成功后调用）。
+/// 把当前嵌入配置指纹写入 `app_settings`（测试 / 非重建场景使用）。
 /// 单文档摄入不再调用它：每份文档的模型指纹记录在 `documents.embed_model`。
 pub fn mark_embed_fingerprint(state: &AppState) {
     let fingerprint = embed_fingerprint(&state.configs.snapshot().embed);
+    mark_embed_fingerprint_with(state, &fingerprint);
+}
+
+/// 把本次重建实际使用的固定指纹写入 `app_settings`。
+/// 重建期间即使切换了模型配置，全局标记也必须与本次写出的向量一致。
+pub fn mark_embed_fingerprint_with(state: &AppState, fingerprint: &str) {
     let result = state.db.with(|conn| {
         conn.execute(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -229,6 +235,9 @@ async fn restore_backup(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // 恢复前先取消在途导入任务并阻止新导入，再独占写锁等待当前写入/重建收尾；
+    // 守卫在恢复完成后才释放，保证旧任务不会向恢复后的数据库继续写入。
+    let _restore_guard = crate::ingest::acquire_restore_write_guard().await?;
     let db = state.db.clone();
     let source_for_task = source.clone();
     tokio::task::spawn_blocking(move || db.restore_from(&source_for_task))
@@ -632,6 +641,26 @@ mod stale_tests {
         };
         assert_eq!(embed_fingerprint(&a), embed_fingerprint(&b));
         assert!(embed_fingerprint(&a).contains("bge-m3"));
+    }
+
+    #[test]
+    fn mark_embed_fingerprint_with_uses_pinned_value_not_current_snapshot() {
+        let state = test_state();
+        let mut changed = state.configs.snapshot().embed.clone();
+        changed.model = "another-embed-model".to_string();
+        state.configs.replace({
+            let mut cfg = state.configs.snapshot();
+            cfg.embed = changed;
+            cfg
+        });
+
+        let pinned = "http://127.0.0.1:9932/v1|reindex-model-a".to_string();
+        mark_embed_fingerprint_with(&state, &pinned);
+        assert_eq!(
+            load_setting(&state.db, SETTINGS_KEY_KB_FINGERPRINT).as_deref(),
+            Some(pinned.as_str()),
+            "全局标记必须写入本次重建固定的指纹，而非当前配置快照"
+        );
     }
 
     #[tokio::test]
