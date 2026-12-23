@@ -1,4 +1,5 @@
 import { LazyStore } from "@tauri-apps/plugin-store";
+import { notifications } from "@mantine/notifications";
 import { create } from "zustand";
 import { getAuthToken } from "../lib/http";
 import {
@@ -167,8 +168,34 @@ const pendingDeletes = new Set<string>();
 /** 本地已删除、但服务端可能还没删掉的会话 id（持久化到当前分区，用于离线删除/失败重试）。 */
 let deletedIds = new Set<string>();
 let serverSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let serverSyncing = false;
 let syncAgain = false;
+let fullSyncInFlight = false;
+let fullSyncQueued = false;
+
+const SYNC_FAILED_NOTIFICATION_ID = "studia-history-sync-failed";
+
+/** 同步失败（非账号切换 / 取消 / 离线）时给出可见提示；固定 id 去重，避免刷屏。 */
+function notifySyncFailure(detail: string): void {
+  if (typeof navigator !== "undefined" && !navigator.onLine) return;
+  notifications.show({
+    id: SYNC_FAILED_NOTIFICATION_ID,
+    title: "会话同步失败",
+    message: `${detail}，本地记录已保留，网络恢复或下次会话变更后会自动重试。`,
+    color: "red",
+    autoClose: 10000,
+  });
+}
+
+/** 同步期间本地会话发生变化时，安排下一轮完整合并，避免本轮跳过回写后漏掉服务端会话。 */
+function scheduleResync(): void {
+  if (syncRetryTimer !== null) clearTimeout(syncRetryTimer);
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    void syncSessionsWithServer();
+  }, SERVER_SYNC_DEBOUNCE_MS);
+}
 
 /** 账号分区切换串行化：避免并发登录 / 刷新交错写同一组 key。 */
 let scopeOpChain: Promise<void> = Promise.resolve();
@@ -183,9 +210,14 @@ function clearScheduledSync(): void {
     clearTimeout(serverSyncTimer);
     serverSyncTimer = null;
   }
+  if (syncRetryTimer !== null) {
+    clearTimeout(syncRetryTimer);
+    syncRetryTimer = null;
+  }
   pendingUpserts.clear();
   pendingDeletes.clear();
   syncAgain = false;
+  fullSyncQueued = false;
   serverSyncing = false;
 }
 
@@ -258,6 +290,7 @@ async function flushServerSync(): Promise<void> {
         if (!stillCurrent()) return;
         // 保留墓碑，下次登录整体同步或下一次变更时继续重试。
         deletedIds.add(id);
+        notifySyncFailure("删除会话失败");
       }
     }
     if (deletes.size > 0) {
@@ -265,12 +298,13 @@ async function flushServerSync(): Promise<void> {
       await persistDeleted(scope, [...deletedIds]);
     }
 
-    const upserts = [...pendingUpserts];
+    const upserts = [...pendingUpserts].filter((id) => !deletedIds.has(id));
     pendingUpserts.clear();
     const { sessions } = useHistoryStore.getState();
     for (let i = 0; i < upserts.length; i += 1) {
       if (!stillCurrent()) return;
       const id = upserts[i];
+      if (deletedIds.has(id)) continue;
       const session = sessions.find((item) => item.id === id);
       if (!session || !isSyncable(session)) continue;
       try {
@@ -284,7 +318,10 @@ async function flushServerSync(): Promise<void> {
       } catch {
         // 失败项与尚未处理的项全部重新入队，不能只放回失败的那一条。
         if (stillCurrent()) {
-          for (let j = i; j < upserts.length; j += 1) pendingUpserts.add(upserts[j]);
+          for (let j = i; j < upserts.length; j += 1) {
+            if (!deletedIds.has(upserts[j])) pendingUpserts.add(upserts[j]);
+          }
+          notifySyncFailure("上传会话失败");
         }
         break;
       }
@@ -324,16 +361,33 @@ function parseServerSession(row: ServerSessionRow): Session | null {
 /**
  * 登录后 / 启动时与当前账号的服务端会话合并：同一会话取 updatedAt 较新的一份；
  * 本地更新或服务端没有的会话上传；本地删除墓碑先同步删除；空会话草稿只留在本地。
- * 未登录、游客分区或服务端不可达时静默跳过，完全不影响本地使用。
+ * 未登录 / 游客分区静默跳过；服务端失败时会给出可见提示但不影响本地使用。
  */
 export async function syncSessionsWithServer(): Promise<void> {
+  if (fullSyncInFlight) {
+    fullSyncQueued = true;
+    return;
+  }
+  fullSyncInFlight = true;
+  try {
+    await runSyncSessionsWithServer();
+  } finally {
+    fullSyncInFlight = false;
+    if (fullSyncQueued) {
+      fullSyncQueued = false;
+      void syncSessionsWithServer();
+    }
+  }
+}
+
+async function runSyncSessionsWithServer(): Promise<void> {
   if (historyLocked || !getAuthToken() || activeScope === null) return;
   const scope = activeScope;
   const epoch = scopeEpoch;
   const stillCurrent = () =>
     !historyLocked && activeScope === scope && scopeEpoch === epoch;
-  const { sessions: localSessions, currentSessionId, hydrated } = useHistoryStore.getState();
-  if (!hydrated) return;
+  const startSessions = useHistoryStore.getState().sessions;
+  if (!useHistoryStore.getState().hydrated) return;
 
   let rows: ServerSessionRow[];
   try {
@@ -341,6 +395,7 @@ export async function syncSessionsWithServer(): Promise<void> {
     if (!Array.isArray(fetched)) return;
     rows = fetched;
   } catch {
+    if (stillCurrent()) notifySyncFailure("拉取会话列表失败");
     return;
   }
   if (!stillCurrent()) return;
@@ -356,7 +411,8 @@ export async function syncSessionsWithServer(): Promise<void> {
       deletedIds.delete(id);
     } catch {
       if (!stillCurrent()) return;
-      // 下次再试；blocked 里仍保留该 id。
+      // 下次再试；blocked 里仍保留该 id，避免被本轮 rows 带回来。
+      notifySyncFailure("删除会话失败");
     }
   }
   if (tombstones.length > 0) {
@@ -365,18 +421,23 @@ export async function syncSessionsWithServer(): Promise<void> {
   }
   if (!stillCurrent()) return;
 
+  // 所有 await 后重新读取最新本地会话与墓碑：期间新增的消息 / 删除的会话必须以最新状态为准。
+  const { sessions: localSessions, currentSessionId } = useHistoryStore.getState();
+  const localChanged = startSessions !== localSessions;
+  for (const id of deletedIds) blocked.add(id);
+
   const serverById = new Map<string, Session>();
   for (const row of rows) {
     const session = parseServerSession(row);
     // 本轮拉取前已删除的会话（blocked）即使服务端删除刚成功，也不能用旧列表把它合并回来。
-    if (session && isSyncable(session) && !blocked.has(session.id) && !deletedIds.has(session.id)) {
+    if (session && isSyncable(session) && !blocked.has(session.id)) {
       serverById.set(session.id, session);
     }
   }
 
   const merged = new Map<string, Session>();
   for (const session of localSessions) {
-    if (isSyncable(session)) merged.set(session.id, session);
+    if (!blocked.has(session.id) && isSyncable(session)) merged.set(session.id, session);
   }
   const push: Session[] = [];
   for (const remote of serverById.values()) {
@@ -384,12 +445,14 @@ export async function syncSessionsWithServer(): Promise<void> {
     if (!local || remote.updatedAt > local.updatedAt) merged.set(remote.id, remote);
   }
   for (const session of localSessions) {
-    if (!isSyncable(session)) continue;
+    if (blocked.has(session.id) || !isSyncable(session)) continue;
     const remote = serverById.get(session.id);
     if (!remote || session.updatedAt > remote.updatedAt) push.push(session);
   }
 
-  const emptyDrafts = localSessions.filter((session) => !isSyncable(session));
+  const emptyDrafts = localSessions.filter(
+    (session) => !isSyncable(session) && !blocked.has(session.id),
+  );
   const mergedSessions = [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   const next = [...emptyDrafts, ...mergedSessions];
   if (next.length === 0) next.push(newSession());
@@ -408,7 +471,7 @@ export async function syncSessionsWithServer(): Promise<void> {
       );
     });
   if (!stillCurrent()) return;
-  if (changed) {
+  if (changed && !localChanged) {
     const keepCurrent =
       currentSessionId !== null && next.some((session) => session.id === currentSessionId);
     const nextCurrent = keepCurrent ? currentSessionId : next[0].id;
@@ -417,21 +480,31 @@ export async function syncSessionsWithServer(): Promise<void> {
       currentSessionId: nextCurrent,
     });
     await writeNow(scopeKeys(scope), next, nextCurrent);
+  } else if (localChanged) {
+    // 同步期间本地有新消息 / 删除：跳过本次合并回写，避免旧 rows 覆盖新消息，下一轮再合并服务端变更。
+    scheduleResync();
   }
   if (!stillCurrent()) return;
 
   // 把本地较新的会话推给服务端（顺序执行，失败即停，后续由防抖队列兜底）。
+  // 每次上传前重新读取最新会话，避免长耗时上传期间新增消息被旧快照覆盖。
   for (const session of push) {
     if (!stillCurrent()) return;
+    if (blocked.has(session.id) || deletedIds.has(session.id)) continue;
+    const latest = useHistoryStore
+      .getState()
+      .sessions.find((item) => item.id === session.id);
+    if (!latest || !isSyncable(latest) || deletedIds.has(latest.id)) continue;
     try {
       await putServerSession({
-        id: session.id,
-        title: session.title,
-        pinned: session.pinned,
-        updatedAt: session.updatedAt,
-        data: JSON.stringify(session),
+        id: latest.id,
+        title: latest.title,
+        pinned: latest.pinned,
+        updatedAt: latest.updatedAt,
+        data: JSON.stringify(latest),
       });
     } catch {
+      if (stillCurrent()) notifySyncFailure("上传会话失败");
       break;
     }
   }

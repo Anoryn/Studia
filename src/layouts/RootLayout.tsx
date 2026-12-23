@@ -128,7 +128,8 @@ export default function RootLayout() {
         const seen = readSeenReminders();
         const fresh = unseen.filter((item) => !seen.includes(item.id));
         if (fresh.length === 0) return;
-        for (const item of fresh.slice(0, REMINDER_TOAST_LIMIT)) {
+        const shown = fresh.slice(0, REMINDER_TOAST_LIMIT);
+        for (const item of shown) {
           notifications.show({
             id: `reminder-${item.id}`,
             title: item.title,
@@ -139,8 +140,9 @@ export default function RootLayout() {
           });
         }
         // 同时发系统原生通知：窗口隐藏到托盘时也能看到提醒（非 Tauri 环境自动忽略）。
-        void pushNativeNotifications(fresh.slice(0, REMINDER_TOAST_LIMIT));
-        writeSeenReminders([...seen, ...fresh.map((item) => item.id)]);
+        void pushNativeNotifications(shown);
+        // 只标记实际发出的提醒，其余留待下一轮，避免漏弹。
+        writeSeenReminders([...seen, ...shown.map((item) => item.id)]);
         // 通知顶栏刷新未读角标。
         window.dispatchEvent(new CustomEvent("studia:messages-changed"));
       } catch {

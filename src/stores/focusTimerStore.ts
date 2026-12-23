@@ -13,6 +13,8 @@ interface TimerSnapshot {
   remaining: number;
   running: boolean;
   endAt: number | null;
+  /** 当前周期进行中修改时长时暂存的新总时长，待 reset / 下一周期开始时生效。 */
+  pendingTotalSeconds: number | null;
 }
 
 interface FocusTimerState extends TimerSnapshot {
@@ -34,6 +36,7 @@ function loadSnapshot(): TimerSnapshot {
     remaining: DEFAULT_SECONDS,
     running: false,
     endAt: null,
+    pendingTotalSeconds: null,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -42,6 +45,9 @@ function loadSnapshot(): TimerSnapshot {
     const total = Number.isFinite(parsed.totalSeconds) && (parsed.totalSeconds as number) >= 60
       ? Math.floor(parsed.totalSeconds as number)
       : DEFAULT_SECONDS;
+    const pending = Number.isFinite(parsed.pendingTotalSeconds) && (parsed.pendingTotalSeconds as number) >= 60
+      ? Math.floor(parsed.pendingTotalSeconds as number)
+      : null;
     let running = parsed.running === true;
     let endAt = running && typeof parsed.endAt === "number" && Number.isFinite(parsed.endAt)
       ? parsed.endAt
@@ -61,10 +67,19 @@ function loadSnapshot(): TimerSnapshot {
         }
       }
     }
-    return { totalSeconds: total, remaining, running, endAt };
+    return { totalSeconds: total, remaining, running, endAt, pendingTotalSeconds: pending };
   } catch {
     return fallback;
   }
+}
+
+/** 在 reset / 下一周期开始时应用暂存的新时长。 */
+function resolvePending(state: TimerSnapshot): TimerSnapshot {
+  const pending = state.pendingTotalSeconds;
+  if (pending === null || pending === state.totalSeconds) {
+    return { ...state, pendingTotalSeconds: null };
+  }
+  return { ...state, totalSeconds: pending, remaining: pending, pendingTotalSeconds: null };
 }
 
 function persist(snapshot: TimerSnapshot): void {
@@ -96,50 +111,52 @@ export const useFocusTimer = create<FocusTimerState>((set, get) => ({
 
   applyDefaultMinutes: (minutes) => {
     const total = Math.max(1, Math.round(minutes)) * 60;
-    const prevTotal = get().totalSeconds;
-    set((state) => {
-      if (state.running) return { totalSeconds: total };
-      // 未开始过（剩余等于原总时长）时跟随默认时长重置；暂停中保留已计时的剩余。
-      const untouched = state.remaining === prevTotal;
-      return {
-        totalSeconds: total,
-        remaining: untouched ? total : state.remaining,
-      };
-    });
-    const next = get();
-    persist({
-      totalSeconds: next.totalSeconds,
-      remaining: next.remaining,
-      running: next.running,
-      endAt: next.endAt,
-    });
+    const state = get();
+    // 当前周期已开始（运行中或暂停中）时只暂存新时长，保持 totalSeconds / endAt 不变，
+    // 避免进度环与结束提示失真；在 reset / 下一周期开始时再生效。
+    const cycleActive = state.running || state.remaining < state.totalSeconds;
+    const next: TimerSnapshot = cycleActive
+      ? { ...state, pendingTotalSeconds: total }
+      : { totalSeconds: total, remaining: total, running: false, endAt: null, pendingTotalSeconds: null };
+    set(next);
+    persist(next);
   },
 
   start: () => {
     if (get().running) return;
-    let remaining = get().remaining;
-    if (remaining <= 0) remaining = get().totalSeconds;
+    const state = get();
+    // 上一周期已结束（remaining === 0）：应用暂存时长后再开启下一周期。
+    const base = state.remaining <= 0 ? resolvePending(state) : state;
+    const remaining = base.remaining <= 0 ? base.totalSeconds : base.remaining;
     const endAt = Date.now() + remaining * 1000;
-    set({ running: true, endAt, remaining });
-    ensureTicker();
-    const next = get();
-    persist({
-      totalSeconds: next.totalSeconds,
-      remaining: next.remaining,
+    const next: TimerSnapshot = {
+      totalSeconds: base.totalSeconds,
+      remaining,
       running: true,
       endAt,
-    });
+      pendingTotalSeconds: base.pendingTotalSeconds,
+    };
+    set(next);
+    ensureTicker();
+    persist(next);
   },
 
   pause: () => {
-    const { running, endAt, totalSeconds, remaining } = get();
+    const { running, endAt, totalSeconds, remaining, pendingTotalSeconds } = get();
     if (!running) return;
     const left = endAt !== null
       ? Math.max(0, Math.min(totalSeconds, computeRemaining(endAt)))
       : remaining;
     stopTicker();
-    set({ running: false, endAt: null, remaining: left });
-    persist({ totalSeconds, remaining: left, running: false, endAt: null });
+    const next: TimerSnapshot = {
+      totalSeconds,
+      remaining: left,
+      running: false,
+      endAt: null,
+      pendingTotalSeconds,
+    };
+    set(next);
+    persist(next);
   },
 
   toggle: () => {
@@ -149,19 +166,34 @@ export const useFocusTimer = create<FocusTimerState>((set, get) => ({
 
   reset: () => {
     stopTicker();
-    const total = get().totalSeconds;
-    set({ running: false, endAt: null, remaining: total });
-    persist({ totalSeconds: total, remaining: total, running: false, endAt: null });
+    const next = resolvePending(get());
+    const applied: TimerSnapshot = {
+      totalSeconds: next.totalSeconds,
+      remaining: next.totalSeconds,
+      running: false,
+      endAt: null,
+      pendingTotalSeconds: null,
+    };
+    set(applied);
+    persist(applied);
   },
 
   tick: () => {
-    const { running, endAt, totalSeconds, remaining } = get();
+    const { running, endAt, totalSeconds, remaining, pendingTotalSeconds } = get();
     if (!running || endAt === null) return;
     const left = Math.min(totalSeconds, computeRemaining(endAt));
     if (left <= 0) {
       stopTicker();
-      set({ remaining: 0, running: false, endAt: null });
-      persist({ totalSeconds, remaining: 0, running: false, endAt: null });
+      // 结束提示按本周期 totalSeconds 计算，pending 留待 reset / 下一周期 start 应用。
+      const next: TimerSnapshot = {
+        totalSeconds,
+        remaining: 0,
+        running: false,
+        endAt: null,
+        pendingTotalSeconds,
+      };
+      set(next);
+      persist(next);
       return;
     }
     if (left !== remaining) set({ remaining: left });
