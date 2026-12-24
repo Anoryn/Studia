@@ -9,6 +9,7 @@ import {
   IconTrash,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import CollectionSelect from "../components/collections/CollectionSelect";
 import DocumentList from "../components/documents/DocumentList";
 import DropZone from "../components/documents/DropZone";
@@ -57,6 +58,9 @@ function describe(error: unknown): string {
 
 /** 知识库页面。集合选择决定请求范围，搜索只影响可见行（不过滤选中集）。 */
 export default function DocumentsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedSource = searchParams.get("source");
+  const autoUpload = searchParams.get("upload") === "1";
   const selectedId = useCollectionStore((state) => state.selectedId);
   const collections = useCollectionStore((state) => state.collections);
   const loadCollections = useCollectionStore((state) => state.load);
@@ -90,6 +94,10 @@ export default function DocumentsPage() {
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchFailures, setBatchFailures] = useState<{ source: string; error: string }[]>([]);
+
+  useEffect(() => {
+    setQuery(requestedSource ?? "");
+  }, [requestedSource]);
 
   const documents = list.status === "success" ? list.documents : [];
 
@@ -287,6 +295,12 @@ export default function DocumentsPage() {
     >
       <DropZone
         compact={hasDocuments}
+        autoOpen={autoUpload}
+        onAutoOpen={() => {
+          const next = new URLSearchParams(searchParams);
+          next.delete("upload");
+          setSearchParams(next, { replace: true });
+        }}
         onIngest={ingest}
         busy={busyLabel !== null}
         busyLabel={busyLabel ?? undefined}

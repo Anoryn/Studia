@@ -289,7 +289,7 @@
   .ls-chat-status > span:last-child { display: none; }
   .section-nav { gap: 0; justify-content: space-between; font-size: clamp(11px, 3.25vw, 14px); }
   .section-nav a { padding-inline: 0; }
-  .section-nav a:only-child, [data-view="qa"] .section-nav, [data-view="diagnosis"] .section-nav { justify-content: flex-start; gap: 24px; }
+  .section-nav a:only-child, [data-view="qa"] .section-nav { justify-content: flex-start; gap: 24px; }
   .entry-body { padding-inline: 18px; }
   .book-cover { padding-top: max(30px, calc(20dvh - 92px)); }
   .book-cover p { font-size: 14px; }

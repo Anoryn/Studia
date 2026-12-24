@@ -1,4 +1,4 @@
-//! 跨模块全局搜索（GET /api/search?q=）：知识库文档、错题、复习、学习计划与任务、消息、对话会话。
+//! 跨模块全局搜索（GET /api/search?q=）：知识库文档与对话会话。
 
 use axum::{
     extract::{Query, State},
@@ -119,140 +119,26 @@ async fn search(
                 content_docs += 1;
             }
 
-        // 错题
-        let mut stmt = conn.prepare(
-            "SELECT id, title, content FROM mistake_records
-             WHERE user_id = ?1 AND deleted_at IS NULL
-               AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
-             ORDER BY updated_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, title, content) in rows {
-            items.push(json!({
-                "kind": "mistake",
-                "id": id,
-                "title": title,
-                "snippet": snippet(&content, &keyword, 36),
-                "route": "/mistakes",
-            }));
-        }
-
-        // 复习
-        let mut stmt = conn.prepare(
-            "SELECT id, title, content FROM review_records
-             WHERE user_id = ?1 AND deleted_at IS NULL
-               AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
-             ORDER BY updated_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, title, content) in rows {
-            items.push(json!({
-                "kind": "review",
-                "id": id,
-                "title": title,
-                "snippet": snippet(&content, &keyword, 36),
-                "route": "/review",
-            }));
-        }
-
-        // 学习计划 / 任务
-        let mut stmt = conn.prepare(
-            "SELECT id, name, knowledge_tags, daily_tasks FROM study_plans
-             WHERE user_id = ?1 AND deleted_at IS NULL
-               AND (name LIKE ?2 ESCAPE '\\' OR knowledge_tags LIKE ?2 ESCAPE '\\' OR daily_tasks LIKE ?2 ESCAPE '\\')
-             ORDER BY updated_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, name, tags, daily_tasks) in rows {
-            let extra = if tags.is_empty() { daily_tasks } else { tags };
-            items.push(json!({
-                "kind": "plan",
-                "id": id,
-                "title": name,
-                "snippet": if extra.is_empty() { "学习计划".to_string() } else { snippet(&extra, &keyword, 36) },
-                "route": "/plans",
-            }));
-        }
-        let mut stmt = conn.prepare(
-            "SELECT id, title, COALESCE(description, '') FROM plan_tasks
-             WHERE user_id = ?1 AND deleted_at IS NULL
-               AND (title LIKE ?2 ESCAPE '\\' OR description LIKE ?2 ESCAPE '\\')
-             ORDER BY updated_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, title, description) in rows {
-            items.push(json!({
-                "kind": "task",
-                "id": id,
-                "title": title,
-                "snippet": if description.is_empty() { "学习任务".to_string() } else { snippet(&description, &keyword, 36) },
-                "route": "/plans",
-            }));
-        }
-
-        // 消息
-        let mut stmt = conn.prepare(
-            "SELECT id, title, content FROM messages
-             WHERE user_id = ?1 AND deleted_at IS NULL
-               AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
-             ORDER BY created_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, title, content) in rows {
-            items.push(json!({
-                "kind": "message",
-                "id": id,
-                "title": title,
-                "snippet": snippet(&content, &keyword, 36),
-                "route": "/messages",
-            }));
-        }
-
-        // 对话会话（标题匹配；点击后打开会话抽屉）
-        let mut stmt = conn.prepare(
-            "SELECT id, title FROM chat_sessions
-             WHERE user_id = ?1 AND title LIKE ?2 ESCAPE '\\'
-             ORDER BY updated_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, title) in rows {
-            items.push(json!({
-                "kind": "chat",
-                "id": id,
-                "title": title,
-                "snippet": "对话会话",
-                "route": "/",
-            }));
-        }
+            // 对话会话（标题匹配；点击后打开会话抽屉）
+            let mut stmt = conn.prepare(
+                "SELECT id, title FROM chat_sessions
+                 WHERE user_id = ?1 AND title LIKE ?2 ESCAPE '\\'
+                 ORDER BY updated_at DESC LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id, pattern, LIMIT_PER_KIND], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, title) in rows {
+                items.push(json!({
+                    "kind": "chat",
+                    "id": id,
+                    "title": title,
+                    "snippet": "对话会话",
+                    "route": "/",
+                }));
+            }
 
             Ok::<Vec<Value>, rusqlite::Error>(items)
         })

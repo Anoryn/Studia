@@ -32,7 +32,7 @@ import BrandMark from "../components/BrandMark";
 import PageShell from "../components/PageShell";
 import { SkeletonCard } from "../components/Skeleton";
 import UpdateDialog from "../components/UpdateDialog";
-import { getSettings, reindexKnowledgeBase, updateSettings, type SettingsView } from "../lib/api";
+import { getSettings, reindexKnowledgeBase, type SettingsView } from "../lib/api";
 import {
   deleteAccount,
   exportDataArchive,
@@ -54,10 +54,7 @@ const SAVED_NOTIFICATION_ID = "settings-saved";
 
 const ARCHIVE_MODULES = [
   { key: "documents", label: "知识库文档与切片", description: "上传的文档、解析内容与向量切片" },
-  { key: "plans", label: "学习计划", description: "学习计划、任务、打卡与薄弱点" },
-  { key: "mistakes", label: "错题与复习", description: "错题与复习记录" },
-  { key: "messages", label: "消息与提醒", description: "消息与提醒" },
-  { key: "ai", label: "AI 记录", description: "AI 答疑与诊断历史" },
+  { key: "ai", label: "AI 记录", description: "AI 答疑历史与对话会话" },
   {
     key: "settings",
     label: "应用设置",
@@ -160,11 +157,6 @@ export default function SettingsPage() {
   const [savingProfile, setSavingProfile] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
-  // 学习偏好：提醒开关 / 每日提醒时间 / 打卡默认专注时长。
-  const [studyEnabled, setStudyEnabled] = useState(true);
-  const [reminderTime, setReminderTime] = useState("20:00");
-  const [focusMinutes, setFocusMinutes] = useState(60);
-  const [savingStudy, setSavingStudy] = useState(false);
   // 开机自启（Windows 注册表 Run 项）。
   const [autostart, setAutostartInfo] = useState<{ supported: boolean; enabled: boolean } | null>(null);
   const [savingAutostart, setSavingAutostart] = useState(false);
@@ -230,9 +222,6 @@ export default function SettingsPage() {
     try {
       const data = await getSettings();
       setSettings(data);
-      setStudyEnabled(data.study.remindersEnabled);
-      setReminderTime(data.study.reminderTime);
-      setFocusMinutes(data.study.focusMinutes);
     } catch (err) {
       setError(describe(err));
     } finally {
@@ -275,34 +264,6 @@ export default function SettingsPage() {
   const profileDirty =
     nickname.trim() !== (user?.nickname ?? "") ||
     avatarUrl.trim() !== (user?.avatarUrl ?? "");
-
-  const studyDirty =
-    settings !== null &&
-    (studyEnabled !== settings.study.remindersEnabled ||
-      reminderTime.trim() !== settings.study.reminderTime ||
-      focusMinutes !== settings.study.focusMinutes);
-
-  const saveStudy = async () => {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(reminderTime.trim())) {
-      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "提醒时间格式应为 HH:MM，例如 20:00", color: "red" });
-      return;
-    }
-    setSavingStudy(true);
-    try {
-      const next = await updateSettings({
-        study: { remindersEnabled: studyEnabled, reminderTime: reminderTime.trim(), focusMinutes },
-      });
-      setSettings(next);
-      setStudyEnabled(next.study.remindersEnabled);
-      setReminderTime(next.study.reminderTime);
-      setFocusMinutes(next.study.focusMinutes);
-      notifications.show({ id: SAVED_NOTIFICATION_ID, message: "学习偏好已保存", color: "green" });
-    } catch (err) {
-      notifications.show({ message: `保存失败：${describe(err)}`, color: "red" });
-    } finally {
-      setSavingStudy(false);
-    }
-  };
 
   /** 由用户选择保存位置，导出勾选的数据模块为 JSON 归档文件。 */
   const handleArchiveExport = async () => {
@@ -525,77 +486,6 @@ export default function SettingsPage() {
               </SectionCard>
 
               <SectionCard
-                title="学习提醒与专注"
-                subtitle="控制学习提醒的生成时机与打卡页默认专注时长"
-              >
-                <div className="ls-setting-row">
-                  <div className="ls-setting-row-main">
-                    <div className="ls-setting-row-title">学习提醒</div>
-                    <div className="ls-setting-row-desc">逾期任务、复习、打卡与计划到期时提醒</div>
-                  </div>
-                  <div className="ls-setting-row-control">
-                    <Switch
-                      aria-label="开启学习提醒"
-                      checked={studyEnabled}
-                      onChange={(event) => setStudyEnabled(event.currentTarget.checked)}
-                      disabled={!token}
-                    />
-                  </div>
-                </div>
-                <div className="ls-setting-row">
-                  <div className="ls-setting-row-main">
-                    <div className="ls-setting-row-title">每日提醒时间</div>
-                    <div className="ls-setting-row-desc">到点后才生成每日类提醒（HH:MM）</div>
-                  </div>
-                  <div className="ls-setting-row-control">
-                    <TextInput
-                      placeholder="20:00"
-                      maxLength={5}
-                      value={reminderTime}
-                      onChange={(event) => setReminderTime(event.currentTarget.value)}
-                      disabled={!token}
-                      w={110}
-                    />
-                  </div>
-                </div>
-                <div className="ls-setting-row">
-                  <div className="ls-setting-row-main">
-                    <div className="ls-setting-row-title">默认专注时长</div>
-                    <div className="ls-setting-row-desc">打卡页的默认专注时长（分钟，5–240）</div>
-                  </div>
-                  <div className="ls-setting-row-control">
-                    <NumberInput
-                      min={5}
-                      max={240}
-                      step={5}
-                      allowDecimal={false}
-                      value={focusMinutes}
-                      onChange={(value) => {
-                        const next = typeof value === "number" ? value : Number(value);
-                        if (Number.isFinite(next)) setFocusMinutes(next);
-                      }}
-                      disabled={!token}
-                      w={130}
-                    />
-                  </div>
-                </div>
-                {studyDirty && (
-                  <div className="ls-setting-actions">
-                    <Button
-                      radius="xl"
-                      size="sm"
-                      px={16}
-                      loading={savingStudy}
-                      disabled={!token}
-                      onClick={() => void saveStudy()}
-                    >
-                      保存偏好
-                    </Button>
-                  </div>
-                )}
-              </SectionCard>
-
-              <SectionCard
                 title="启动与常驻"
                 subtitle="关闭主窗口后会缩到系统托盘继续运行；右键托盘图标选「退出 Studia」可彻底退出"
               >
@@ -812,7 +702,7 @@ export default function SettingsPage() {
                       <div className="ls-setting-row-main">
                         <div className="ls-setting-row-title">永久删除账号</div>
                         <div className="ls-setting-row-desc">
-                          账号下的学习计划、打卡、错题、消息与对话记录会一起删除。
+                          账号下的对话记录、AI 答疑与相关数据会一起删除。
                         </div>
                       </div>
                       <Button
@@ -1050,7 +940,7 @@ export default function SettingsPage() {
         centered
       >
         <Alert color="red" variant="light" icon={<IconAlertCircle size={16} />} style={{ marginBottom: 12 }}>
-          此操作不可恢复：账号以及该账号下的学习计划、任务、打卡、错题、复习、消息、对话记录都会被永久删除。
+          此操作不可恢复：账号以及该账号下的对话记录、AI 答疑等数据都会被永久删除。
         </Alert>
         <PasswordInput
           label="输入当前密码以确认"

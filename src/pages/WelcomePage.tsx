@@ -105,14 +105,14 @@ export default function WelcomePage() {
         {step === "welcome" && (
           <section className="book-cover">
             <h1>欢迎使用 <em>Studia</em></h1>
-            <p>在自己的资料里找答案，把疑问记进错题本。<br />跟着学习计划，在合适的时候再复习。</p>
+            <p>在自己的资料里找答案，让 AI 帮你整理论文与解答疑问。<br />引用可回看原文，资料始终留在本机。</p>
             <div className="entry-actions">
               <Button size="md" rightSection={<IconArrowRight size={18} />} onClick={() => void runDetect()}>
                 开始检测本机环境
               </Button>
               <Button size="md" variant="default" onClick={finish}>跳过，直接进入</Button>
             </div>
-            <div className="entry-note"><IconLock size={15} />资料与学习记录保存在本机</div>
+            <div className="entry-note"><IconLock size={15} />资料与对话记录保存在本机</div>
           </section>
         )}
 

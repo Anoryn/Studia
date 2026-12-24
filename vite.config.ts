@@ -40,8 +40,8 @@ export default defineConfig({
         }
       : undefined,
     watch: {
-      // 避免 Rust 侧文件变更触发前端热更新
-      ignored: ["**/src-tauri/**"],
+      // 排除后端源码、Cargo 产物与运行数据：target/ 下的 exe 被后端占用时，Windows 会报 EBUSY。
+      ignored: ["**/src-tauri/**", "**/server/**", "**/target/**", "**/data/**"],
     },
   },
 });

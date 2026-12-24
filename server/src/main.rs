@@ -1,4 +1,4 @@
-//! Studia 后端：知识库（混合检索 + 重排 + 流式问答）与学习平台接口，监听 127.0.0.1:3001。
+//! Studia 后端：知识库（混合检索 + 重排 + 流式问答）与本地账号、对话、设置接口，监听 127.0.0.1:3001。
 //! 全部数据在单个 SQLite 文件；模型推理走 OpenAI 兼容的 llama.cpp（聊天 9931 / 嵌入 9932 / 重排 9933）。
 //! 安全：CORS 白名单 + Origin 守卫；知识库写入与设置保存需要登录（Bearer 令牌）。
 
@@ -18,21 +18,18 @@ mod generator;
 mod health;
 mod ingest;
 mod llm;
-mod mistake;
 mod paths;
 mod path_guard;
 mod query;
 mod rank;
 mod reranker;
 mod retrieve;
-mod review;
 mod search;
 mod services;
 mod settings;
 mod setup;
 mod state;
 mod store;
-mod study;
 #[cfg(test)]
 mod test_util;
 mod tokenizer;
@@ -254,9 +251,6 @@ fn build_router(state: AppState) -> Router {
         .merge(auth::router())
         // chat::router() 仅为 PUT /api/chat/sessions/{id} 单独放宽 DefaultBodyLimit（8 MiB），其余路由仍走默认 2 MiB。
         .merge(chat::router())
-        .merge(study::router())
-        .merge(mistake::router())
-        .merge(review::router())
         .merge(ai::router())
         .merge(settings::router())
         .merge(setup::router())
@@ -325,5 +319,57 @@ mod tests {
         assert!(!is_allowed_origin("https://evil.example.com"));
         assert!(!is_allowed_origin("http://localhost:9999"));
         assert!(!is_allowed_origin("null"));
+    }
+
+    #[tokio::test]
+    async fn removed_learning_routes_are_not_registered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_router(crate::test_util::test_state()))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let removed = [
+            ("GET", "/api/plan/list"),
+            ("POST", "/api/plan/create"),
+            ("GET", "/api/task/list"),
+            ("POST", "/api/checkin/submit"),
+            ("GET", "/api/data/overview"),
+            ("GET", "/api/data/weak-point"),
+            ("GET", "/api/message/list"),
+            ("GET", "/api/mistake/list"),
+            ("GET", "/api/review/list"),
+            ("POST", "/api/ai/diagnosis/create"),
+            ("GET", "/api/ai/diagnosis/history"),
+        ];
+        for (method, path) in removed {
+            let response = client
+                .request(
+                    reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                    format!("{base}{path}"),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path} 应已删除");
+        }
+
+        // 保留的功能路由继续生效：健康检查公开，AI 答疑与搜索仍需登录。
+        let health = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let settings = client.get(format!("{base}/api/settings")).send().await.unwrap();
+        assert_eq!(settings.status(), StatusCode::OK);
+        let settings_body: serde_json::Value = settings.json().await.unwrap();
+        assert!(settings_body.get("study").is_none(), "设置响应不应再包含学习偏好");
+        for path in ["/api/ai/chat/history", "/api/search?q=test"] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path} 应保留");
+        }
+        server.abort();
     }
 }

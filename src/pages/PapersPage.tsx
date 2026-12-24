@@ -29,6 +29,7 @@ import {
   IconTrash,
 } from "@tabler/icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import MarkdownBody from "../components/message/MarkdownBody";
 import PageShell from "../components/PageShell";
 import { aiChatStream, type AiChatStreamHandle } from "../lib/api";
@@ -235,6 +236,8 @@ function PaperAiPanel({ paperTitle, field, section, onInsert }: PaperAiPanelProp
  * 草稿保存在本机 localStorage，不依赖后端与登录状态。
  */
 export default function PapersPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const papers = usePaperStore((state) => state.papers);
   const createDraft = usePaperStore((state) => state.create);
   const updateDraft = usePaperStore((state) => state.update);
@@ -255,6 +258,7 @@ export default function PapersPage() {
   const [targetWords, setTargetWords] = useState<number | string>(defaultTargetWords(KIND_LABELS[0]));
 
   const active = useMemo(() => papers.find((paper) => paper.id === activeId) ?? null, [papers, activeId]);
+  const handledSearch = useRef<string | null>(null);
 
   const currentSection = useMemo(() => {
     if (!active) return null;
@@ -304,6 +308,25 @@ export default function PapersPage() {
     setFormError(null);
     setCreateOpen(true);
   };
+
+  useEffect(() => {
+    if (!location.search) {
+      handledSearch.current = null;
+      return;
+    }
+    if (handledSearch.current === location.search) return;
+    const params = new URLSearchParams(location.search);
+    const paperId = params.get("id");
+    const startNew = params.get("new") === "1";
+    if (paperId === null && !startNew) return;
+    handledSearch.current = location.search;
+    if (paperId !== null) {
+      const paper = papers.find((item) => item.id === paperId);
+      if (paper) openPaper(paper);
+    }
+    if (startNew) openCreate();
+    navigate(location.pathname, { replace: true });
+  }, [location.pathname, location.search, navigate, papers]);
 
   const submitCreate = () => {
     const trimmed = title.trim();

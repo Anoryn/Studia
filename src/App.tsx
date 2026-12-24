@@ -4,24 +4,19 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { SkeletonCard } from "./components/Skeleton";
 import { checkForUpdateOnStartup, isUpdaterSupported } from "./lib/updater";
 import RootLayout from "./layouts/RootLayout";
-import ChatPage from "./pages/ChatPage";
+import HomePage from "./pages/HomePage";
 import { useAuthStore } from "./stores/authStore";
 
-// 除首屏对话页外全部按路由懒加载：首包只含外壳 + 对话，其余页面与 KaTeX / 图标按需加载。
+// 首屏只加载外壳和首页，其余页面按路由加载。
 const AssistantPage = lazy(() => import("./pages/AssistantPage"));
-const CheckinPage = lazy(() => import("./pages/CheckinPage"));
+const ChatPage = lazy(() => import("./pages/ChatPage"));
 const DocumentsPage = lazy(() => import("./pages/DocumentsPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
-const MessagesPage = lazy(() => import("./pages/MessagesPage"));
-const MistakesPage = lazy(() => import("./pages/MistakesPage"));
 const PapersPage = lazy(() => import("./pages/PapersPage"));
-const PlansPage = lazy(() => import("./pages/PlansPage"));
-const ReviewPage = lazy(() => import("./pages/ReviewPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
-const StudyPage = lazy(() => import("./pages/StudyPage"));
 const WelcomePage = lazy(() => import("./pages/WelcomePage"));
 
-/** 学习相关页面需要本地账号登录；未登录时跳转到登录页并记住来路。 */
+/** AI 助手需要本地账号登录；未登录时跳转到登录页并记住来路。 */
 function RequireAuth({ children }: { children: ReactNode }) {
   const token = useAuthStore((state) => state.token);
   const location = useLocation();
@@ -73,21 +68,15 @@ export default function App() {
         <Route path="/welcome" element={<WelcomePage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route element={<RootLayout />}>
-          <Route path="/" element={<ChatPage />} />
+          <Route path="/" element={<HomePage />} />
+          <Route path="/chat" element={<ChatPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
           {/* 创作论文：草稿保存在本机，游客也可使用 */}
           <Route path="/papers" element={<PapersPage />} />
           {/* 兼容旧链接：统一收敛到新入口 */}
           <Route path="/models" element={<Navigate to="/settings" replace />} />
-          <Route path="/qa" element={<Navigate to="/assistant?tab=qa" replace />} />
-          <Route path="/diagnosis" element={<Navigate to="/assistant?tab=diagnosis" replace />} />
-          <Route path="/study" element={<RequireAuth><StudyPage /></RequireAuth>} />
-          <Route path="/plans" element={<RequireAuth><PlansPage /></RequireAuth>} />
-          <Route path="/checkin" element={<RequireAuth><CheckinPage /></RequireAuth>} />
-          <Route path="/mistakes" element={<RequireAuth><MistakesPage /></RequireAuth>} />
-          <Route path="/review" element={<RequireAuth><ReviewPage /></RequireAuth>} />
-          <Route path="/messages" element={<RequireAuth><MessagesPage /></RequireAuth>} />
-          {/* AI 助手：答疑 + 诊断合并为同一入口，由顶栏切换（?tab=qa|diagnosis） */}
+          <Route path="/qa" element={<Navigate to="/assistant" replace />} />
+          <Route path="/diagnosis" element={<Navigate to="/assistant" replace />} />
           <Route path="/assistant" element={<RequireAuth><AssistantPage /></RequireAuth>} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

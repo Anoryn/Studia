@@ -340,7 +340,12 @@ body {
 }
 .mantine-Menu-item {
   border-radius: var(--r-sm);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.mantine-Menu-itemLabel {
+  font-size: 14px;
+  line-height: 1.5;
 }
 .mantine-Modal-content {
   border-radius: var(--r-lg);
@@ -3000,39 +3005,6 @@ body {
 }
 .ls-accent-dot[data-active='true'] {
   box-shadow: 0 0 0 2px var(--ink);
-}
-.ls-shortcut-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.ls-shortcut-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  font-size: 13px;
-  color: var(--ink);
-}
-.ls-shortcut-keys {
-  flex-shrink: 0;
-  display: inline-flex;
-  gap: 4px;
-  width: 150px;
-}
-.ls-shortcut-keys kbd {
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-strong);
-  color: var(--ink);
-  white-space: nowrap;
-}
-.ls-shortcut-desc {
-  color: var(--ink-2);
-  line-height: 1.5;
 }
 .ls-model-chip {
   display: inline-flex;

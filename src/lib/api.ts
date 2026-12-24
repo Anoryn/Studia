@@ -427,13 +427,17 @@ async function errorDetail(response: Response): Promise<string> {
 /** 文档列表；`collectionId` 省略 = 全库（跨集合按 source 聚合，保持旧行为）。 */
 export async function listDocuments(
   collectionId?: string,
+  options?: { recent?: boolean; signal?: AbortSignal },
 ): Promise<DocumentItem[]> {
-  const scope =
-    collectionId === undefined
-      ? ""
-      : `?collection_id=${encodeURIComponent(collectionId)}`;
+  const query = new URLSearchParams();
+  if (collectionId !== undefined) query.set("collection_id", collectionId);
+  if (options?.recent) query.set("recent", "true");
+  const queryString = query.toString();
+  const scope = queryString === "" ? "" : "?" + queryString;
   try {
-    const response = await fetch(`${API_BASE}/api/documents${scope}`);
+    const response = await fetch(API_BASE + "/api/documents" + scope, {
+      signal: options?.signal,
+    });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}${await errorDetail(response)}`);
     }
@@ -606,17 +610,6 @@ export interface SettingsView {
     embedStale: boolean;
     chunks: number;
   };
-  study: StudyPrefs;
-}
-
-/** 学习偏好（对应后端 app_settings 的 study_prefs）。 */
-export interface StudyPrefs {
-  /** 关闭后不再生成学习提醒 */
-  remindersEnabled: boolean;
-  /** 每日提醒时间（本地 HH:MM），到点后才生成每日类提醒 */
-  reminderTime: string;
-  /** 打卡页默认专注时长（分钟，5–240） */
-  focusMinutes: number;
 }
 
 /** `POST /api/kb/reindex` —— 用当前嵌入模型重建全部切片向量（需登录）。 */
@@ -655,7 +648,6 @@ export interface SettingsUpdateInput {
   chat?: ServiceSettingsUpdate;
   embed?: ServiceSettingsUpdate;
   rerank?: ServiceSettingsUpdate;
-  study?: StudyPrefs;
 }
 
 export async function getSettings(): Promise<SettingsView> {

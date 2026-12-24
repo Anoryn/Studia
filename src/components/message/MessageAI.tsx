@@ -3,7 +3,6 @@ import {
   IconCheck,
   IconCopy,
   IconListSearch,
-  IconNotebook,
   IconPlugConnected,
   IconRefresh,
   IconSparkles,
@@ -22,12 +21,10 @@ export interface MessageAIProps {
   onOpen?: (id: string) => void;
   /** 该条 AI 消息对应的用户提问；取不到则不渲染检索调试。 */
   userQuery?: string;
-  /** 一键把「提问 + 本回答」收录进错题本；未提供则不显示该操作。 */
-  onCollect?: (question: string, answer: string) => Promise<void>;
 }
 
-/** AI 消息：头像 + 正文 + 上标引用 + 底部操作行（来源 / 复制 / 收录错题 / 重新生成 / 检索详情）。 */
-export default function MessageAI({ message, onRetry, onOpen, userQuery, onCollect }: MessageAIProps) {
+/** AI 消息：头像 + 正文 + 上标引用 + 底部操作行（来源 / 复制 / 重新生成 / 检索详情）。 */
+export default function MessageAI({ message, onRetry, onOpen, userQuery }: MessageAIProps) {
   const streaming = message.status === "streaming";
   const reconnecting = message.status === "reconnecting";
   const failed = message.status === "error";
@@ -41,21 +38,6 @@ export default function MessageAI({ message, onRetry, onOpen, userQuery, onColle
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [debugMounted, setDebugMounted] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [collecting, setCollecting] = useState(false);
-  const [collected, setCollected] = useState(false);
-
-  const collect = async () => {
-    if (!onCollect || debugQuery === "" || collecting || collected) return;
-    setCollecting(true);
-    try {
-      await onCollect(debugQuery, message.text);
-      setCollected(true);
-    } catch {
-      // 失败提示由 onCollect 的调用方负责（notifications）。
-    } finally {
-      setCollecting(false);
-    }
-  };
 
   const copy = () => {
     if (!message.text) return;
@@ -131,22 +113,6 @@ export default function MessageAI({ message, onRetry, onOpen, userQuery, onColle
               {copied ? <IconCheck size={14} stroke={1.8} /> : <IconCopy size={14} stroke={1.8} />}
               {copied ? "已复制" : "复制"}
             </button>
-            {onCollect && debugQuery !== "" && (
-              <button
-                type="button"
-                className="ls-act"
-                data-open={collected}
-                disabled={collecting || collected}
-                onClick={() => void collect()}
-              >
-                {collected ? (
-                  <IconCheck size={14} stroke={1.8} />
-                ) : (
-                  <IconNotebook size={14} stroke={1.8} />
-                )}
-                {collected ? "已收录错题" : collecting ? "收录中…" : "收录错题"}
-              </button>
-            )}
             {onRetry && (
               <button type="button" className="ls-act" onClick={() => onRetry?.(message.id)}>
                 <IconRefresh size={14} stroke={1.8} />

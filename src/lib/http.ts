@@ -1,4 +1,4 @@
-/** 通用 HTTP 客户端：统一错误文案与 Bearer 令牌注入（学习平台接口使用）。 */
+/** 通用 HTTP 客户端：统一错误文案与 Bearer 令牌注入（需登录的应用接口使用）。 */
 
 import { API_BASE } from "./api";
 

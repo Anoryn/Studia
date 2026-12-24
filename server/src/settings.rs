@@ -15,7 +15,7 @@ use rusqlite::{
     types::{Value as SqlValue, ValueRef},
     Connection, OptionalExtension,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -41,8 +41,8 @@ pub fn embed_fingerprint(cfg: &ServiceConfig) -> String {
     )
 }
 
-/// 把当前嵌入配置指纹写入 `app_settings`（测试 / 非重建场景使用）。
-/// 单文档摄入不再调用它：每份文档的模型指纹记录在 `documents.embed_model`。
+/// 把当前嵌入配置指纹写入 `app_settings`（仅测试使用；单文档摄入记录在 `documents.embed_model`）。
+#[cfg(test)]
 pub fn mark_embed_fingerprint(state: &AppState) {
     let fingerprint = embed_fingerprint(&state.configs.snapshot().embed);
     mark_embed_fingerprint_with(state, &fingerprint);
@@ -61,70 +61,6 @@ pub fn mark_embed_fingerprint_with(state: &AppState, fingerprint: &str) {
     if let Err(error) = result {
         tracing::warn!(error = %error, "failed to persist kb embed fingerprint");
     }
-}
-
-/// 学习偏好（提醒开关 / 每日提醒时间 / 默认专注时长）在 `app_settings` 中的 key。
-pub const SETTINGS_KEY_STUDY_PREFS: &str = "study_prefs";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StudyPrefs {
-    pub reminders_enabled: bool,
-    /// 本地时间 HH:MM；每日类提醒只在当前时间达到该时刻后才生成。
-    pub reminder_time: String,
-    /// 打卡页默认专注时长（分钟）。
-    pub focus_minutes: i64,
-}
-
-impl Default for StudyPrefs {
-    fn default() -> Self {
-        Self {
-            reminders_enabled: true,
-            reminder_time: "20:00".to_string(),
-            focus_minutes: 60,
-        }
-    }
-}
-
-impl StudyPrefs {
-    /// 校验提交值：提醒时间必须为合法 HH:MM，专注时长收敛到 5–240 分钟。
-    fn validate(mut self) -> Result<Self, AppError> {
-        if !valid_hhmm(&self.reminder_time) {
-            return Err(AppError::bad_request("提醒时间格式应为 HH:MM（例如 20:00）"));
-        }
-        self.focus_minutes = self.focus_minutes.clamp(5, 240);
-        Ok(self)
-    }
-
-    /// 读库容错：脏数据回退默认值，不因设置损坏阻塞业务。
-    fn normalized(mut self) -> Self {
-        if !valid_hhmm(&self.reminder_time) {
-            self.reminder_time = Self::default().reminder_time;
-        }
-        self.focus_minutes = self.focus_minutes.clamp(5, 240);
-        self
-    }
-}
-
-fn valid_hhmm(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 5 || bytes[2] != b':' {
-        return false;
-    }
-    if !bytes[..2].iter().all(u8::is_ascii_digit) || !bytes[3..].iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    let hour = value[..2].parse::<u32>().unwrap_or(99);
-    let minute = value[3..].parse::<u32>().unwrap_or(99);
-    hour < 24 && minute < 60
-}
-
-/// 读取学习偏好；未保存或损坏时返回默认值。
-pub fn load_study_prefs(db: &Db) -> StudyPrefs {
-    load_setting(db, SETTINGS_KEY_STUDY_PREFS)
-        .and_then(|raw| serde_json::from_str::<StudyPrefs>(&raw).ok())
-        .map(StudyPrefs::normalized)
-        .unwrap_or_default()
 }
 
 fn load_setting(db: &Db, key: &str) -> Option<String> {
@@ -196,22 +132,19 @@ const MODEL_ENV_KEYS: [&str; 9] = [
 const ARCHIVE_FORMAT: &str = "studia-archive";
 const ARCHIVE_VERSION: i64 = 1;
 
-/// 固定 6 个模块（表顺序兼顾外键依赖）。
-const ARCHIVE_MODULES: [&str; 6] = ["documents", "plans", "mistakes", "messages", "ai", "settings"];
+/// 固定 3 个模块（表顺序兼顾外键依赖）。
+const ARCHIVE_MODULES: [&str; 3] = ["documents", "ai", "settings"];
 
 fn module_tables(module: &str) -> Option<&'static [&'static str]> {
     match module {
         "documents" => Some(&["documents", "chunks"]),
-        "plans" => Some(&["study_plans", "plan_tasks", "checkin_records", "weak_points"]),
-        "mistakes" => Some(&["mistake_records", "review_records"]),
-        "messages" => Some(&["messages"]),
-        "ai" => Some(&["ai_chats", "ai_diagnoses", "chat_sessions"]),
+        "ai" => Some(&["ai_chats", "chat_sessions"]),
         "settings" => Some(&["app_settings"]),
         _ => None,
     }
 }
 
-/// 全局表：导出/导入整表；其余 10 张用户表按 `user_id` 过滤并强制归属当前账号。
+/// 全局表：导出/导入整表；其余用户表按 `user_id` 过滤并强制归属当前账号。
 fn is_global_table(table: &str) -> bool {
     matches!(table, "documents" | "chunks" | "app_settings")
 }
@@ -670,7 +603,6 @@ fn settings_payload(state: &AppState) -> Value {
             "embedStale": embed_is_stale(state, &config.embed),
             "chunks": chunk_count(&state.db),
         },
-        "study": load_study_prefs(&state.db),
     })
 }
 
@@ -692,7 +624,6 @@ struct UpdateSettingsRequest {
     chat: Option<ServiceUpdate>,
     embed: Option<ServiceUpdate>,
     rerank: Option<ServiceUpdate>,
-    study: Option<StudyPrefs>,
 }
 
 fn merge_service(
@@ -800,35 +731,16 @@ async fn update_settings(
         }
     }
 
-    // 先完成全部校验，再在同一事务里写入模型配置与学习偏好，最后热替换内存配置。
-    // 否则 study 非法时会返回 400，但模型配置已经被写入并生效。
-    let study_update = match request.study {
-        Some(study) => Some(study.validate()?),
-        None => None,
-    };
+    // 全部校验完成后再持久化模型配置并热替换内存配置。
     let serialized =
         serde_json::to_string(&next).map_err(|error| AppError::internal(error.into()))?;
-    let serialized_study = study_update
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| AppError::internal(error.into()))?;
     let now = db::now_iso();
     state.db.with(|conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             rusqlite::params![SETTINGS_KEY_MODEL, serialized, now],
         )?;
-        if let Some(study_json) = &serialized_study {
-            tx.execute(
-                "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                rusqlite::params![SETTINGS_KEY_STUDY_PREFS, study_json, now],
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     })?;
 
@@ -841,33 +753,6 @@ async fn update_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn study_prefs_validate_and_fallback() {
-        assert!(valid_hhmm("00:00") && valid_hhmm("23:59") && valid_hhmm("20:00"));
-        assert!(!valid_hhmm("24:00") && !valid_hhmm("9:00") && !valid_hhmm("20:60") && !valid_hhmm("ab:cd"));
-
-        let ok = StudyPrefs { reminders_enabled: false, reminder_time: "07:30".into(), focus_minutes: 25 }
-            .validate()
-            .unwrap();
-        assert_eq!(ok.focus_minutes, 25);
-        assert!(!ok.reminders_enabled);
-
-        // 专注时长越界被收敛
-        let clamped = StudyPrefs { reminders_enabled: true, reminder_time: "20:00".into(), focus_minutes: 9999 }
-            .validate()
-            .unwrap();
-        assert_eq!(clamped.focus_minutes, 240);
-
-        // 非法时间被拒绝
-        let bad = StudyPrefs { reminders_enabled: true, reminder_time: "25:99".into(), focus_minutes: 60 };
-        assert!(bad.validate().is_err());
-
-        // 读库容错回退默认值
-        let dirty = StudyPrefs { reminders_enabled: true, reminder_time: "bad".into(), focus_minutes: 1 }.normalized();
-        assert_eq!(dirty.reminder_time, "20:00");
-        assert_eq!(dirty.focus_minutes, 5);
-    }
 
     #[test]
     fn extracts_ports_from_urls() {
@@ -1064,23 +949,12 @@ mod archive_tests {
     use super::*;
     use crate::test_util::{test_state, TestDir};
 
-    fn insert_plan(db: &Db, id: &str, user_id: &str, name: &str) {
+    fn insert_session(db: &Db, id: &str, user_id: &str, title: &str) {
         db.with(|conn| {
             conn.execute(
-                "INSERT INTO study_plans (id, user_id, name, start_date, end_date, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '2026-01-01', '2026-01-31', '2026-01-01', '2026-01-01')",
-                params![id, user_id, name],
-            )
-        })
-        .unwrap();
-    }
-
-    fn insert_mistake(db: &Db, id: &str, user_id: &str, title: &str) {
-        db.with(|conn| {
-            conn.execute(
-                "INSERT INTO mistake_records (id, user_id, title, content, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '内容', '2026-01-01', '2026-01-01')",
-                params![id, user_id, title],
+                "INSERT INTO chat_sessions (user_id, id, title, pinned, updated_at, data)
+                 VALUES (?1, ?2, ?3, 0, 1, '{}')",
+                params![user_id, id, title],
             )
         })
         .unwrap();
@@ -1094,19 +968,22 @@ mod archive_tests {
     fn archive_request_accepts_camel_case_fields() {
         let request: DataArchiveRequest = serde_json::from_value(json!({
             "mode": "export",
-            "modules": ["plans", "settings"],
+            "modules": ["documents", "settings"],
             "targetPath": "C:/tmp/studia-archive.json"
         }))
         .unwrap();
         assert_eq!(request.mode, "export");
-        assert_eq!(request.modules, vec!["plans", "settings"]);
+        assert_eq!(request.modules, vec!["documents", "settings"]);
         assert_eq!(request.target_path.as_deref(), Some("C:/tmp/studia-archive.json"));
         assert!(request.source_path.is_none());
         assert_eq!(validate_modules(&[]).unwrap_err().to_string(), "请至少选择一个数据模块");
         assert!(validate_modules(&["documents".into(), "unknown".into()]).is_err());
+        for removed in ["plans", "mistakes", "messages"] {
+            assert!(validate_modules(&[removed.into()]).is_err(), "已移除模块 `{removed}` 不应再被接受");
+        }
         assert_eq!(
-            validate_modules(&["plans".into(), "plans".into(), " ai ".into()]).unwrap(),
-            vec!["plans", "ai"]
+            validate_modules(&["documents".into(), "documents".into(), " ai ".into()]).unwrap(),
+            vec!["documents", "ai"]
         );
     }
 
@@ -1150,6 +1027,8 @@ mod archive_tests {
                             ('u2','u2','h','U2','user',0,'2026-01-01','2026-01-01');
                      INSERT INTO chat_sessions (user_id, id, title, pinned, updated_at, data)
                      VALUES ('u1','s1','会话A',0,1,'{}'), ('u2','s2','会话B',0,1,'{}');
+                     INSERT INTO ai_chats (id, user_id, role, content, created_at)
+                     VALUES ('c1','u1','user','问题A','2026-01-01'), ('c2','u2','assistant','答案B','2026-01-01');
                      INSERT INTO documents (id, source, collection_id, indexed_at)
                      VALUES ('d1','a.md','default','2026-01-01');
                      INSERT INTO chunks (id, document_id, text, chunk_path)
@@ -1159,15 +1038,8 @@ mod archive_tests {
                 )
             })
             .unwrap();
-        insert_plan(&state.db, "p1", "u1", "计划A");
-        insert_plan(&state.db, "p2", "u2", "计划B");
 
-        let modules = vec![
-            "documents".to_string(),
-            "plans".to_string(),
-            "ai".to_string(),
-            "settings".to_string(),
-        ];
+        let modules = all_modules();
         let archive = export_archive_json(&state.db, "u1", &modules).unwrap();
         assert_eq!(archive["format"], ARCHIVE_FORMAT);
         assert_eq!(archive["version"], ARCHIVE_VERSION);
@@ -1175,17 +1047,19 @@ mod archive_tests {
         assert_eq!(archive["modules"], json!(modules));
 
         let data = archive["data"].as_object().unwrap();
-        assert_eq!(data.len(), 10, "应包含所选模块的 10 张表：{:?}", data.keys());
-        assert!(data.get("users").is_none());
-        assert!(data.get("sessions").is_none());
+        assert_eq!(data.len(), 5, "应只包含知识库、AI 记录与设置相关的 5 张表：{:?}", data.keys());
+        for legacy in ["users", "sessions", "study_plans", "mistake_records", "review_records", "messages", "ai_diagnoses"] {
+            assert!(data.get(legacy).is_none(), "归档不应包含 `{legacy}`");
+        }
 
-        let plans = data["study_plans"].as_array().unwrap();
-        assert_eq!(plans.len(), 1, "用户表只导出当前用户行");
-        assert_eq!(plans[0]["user_id"], json!("u1"));
-        assert_eq!(plans[0]["name"], json!("计划A"));
+        let chats = data["ai_chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1, "用户表只导出当前用户行");
+        assert_eq!(chats[0]["user_id"], json!("u1"));
+        assert_eq!(chats[0]["content"], json!("问题A"));
         let sessions = data["chat_sessions"].as_array().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["user_id"], json!("u1"));
+        assert_eq!(sessions[0]["title"], json!("会话A"));
         assert_eq!(data["documents"].as_array().unwrap().len(), 1, "documents 导出全表");
         assert_eq!(data["chunks"].as_array().unwrap().len(), 1, "chunks 导出全表");
         assert_eq!(data["app_settings"].as_array().unwrap().len(), 1, "app_settings 导出全表");
@@ -1194,8 +1068,7 @@ mod archive_tests {
     #[test]
     fn archive_import_replaces_selected_modules_and_overrides_user_id() {
         let source = test_state();
-        insert_plan(&source.db, "p-src", "u1", "源计划");
-        insert_mistake(&source.db, "m-src", "u1", "源错题");
+        insert_session(&source.db, "s-src", "u1", "源会话");
         source
             .db
             .with(|conn| {
@@ -1215,9 +1088,8 @@ mod archive_tests {
         .unwrap();
 
         let target = test_state();
-        insert_plan(&target.db, "p-dst-u1", "u1", "目标U1计划");
-        insert_plan(&target.db, "p-dst-u2", "u2", "目标U2计划");
-        insert_mistake(&target.db, "m-dst-u2", "u2", "目标U2错题");
+        insert_session(&target.db, "s-keep-u1", "u1", "保留U1会话");
+        insert_session(&target.db, "s-dst-u2", "u2", "目标U2会话");
         target
             .db
             .with(|conn| {
@@ -1232,14 +1104,15 @@ mod archive_tests {
             })
             .unwrap();
 
-        // 仅导入 plans：源 u1 行导入后归属 u2，其他用户与其他模块不受影响。
-        let imported = import_archive_json(&target.db, "u2", &["plans".into()], &raw).unwrap();
-        assert_eq!(imported, vec!["plans"]);
-        let plans: Vec<(String, String, String)> = target
+        // 仅导入 ai：源 u1 的会话导入后归属 u2，其他用户与其他模块不受影响。
+        let imported = import_archive_json(&target.db, "u2", &["ai".into()], &raw).unwrap();
+        assert_eq!(imported, vec!["ai"]);
+        let sessions: Vec<(String, String, String)> = target
             .db
             .with(|conn| {
-                let mut stmt =
-                    conn.prepare("SELECT id, user_id, name FROM study_plans ORDER BY id")?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, title FROM chat_sessions ORDER BY user_id, id",
+                )?;
                 let rows = stmt
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect();
@@ -1247,23 +1120,24 @@ mod archive_tests {
             })
             .unwrap();
         assert_eq!(
-            plans,
+            sessions,
             vec![
-                ("p-dst-u1".into(), "u1".into(), "目标U1计划".into()),
-                ("p-src".into(), "u2".into(), "源计划".into()),
+                ("s-keep-u1".into(), "u1".into(), "保留U1会话".into()),
+                ("s-src".into(), "u2".into(), "源会话".into()),
             ]
         );
-        let u2_mistakes: i64 = target
+        let (doc_sources, setting_keys): (Vec<String>, Vec<String>) = target
             .db
             .with(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM mistake_records WHERE user_id = 'u2'",
-                    [],
-                    |row| row.get(0),
-                )
+                let mut stmt = conn.prepare("SELECT source FROM documents")?;
+                let docs = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut stmt = conn.prepare("SELECT key FROM app_settings")?;
+                let keys = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((docs, keys))
             })
             .unwrap();
-        assert_eq!(u2_mistakes, 1, "未选中的 mistakes 模块不得被清空");
+        assert_eq!(doc_sources, vec!["dst.md"], "未选中的 documents 模块不得被清空");
+        assert_eq!(setting_keys, vec!["other"], "未选中的 settings 模块不得被清空");
 
         // 导入 documents + settings：全表替换，chunks 随 documents 级联清理后按归档重建。
         let imported = import_archive_json(
@@ -1297,47 +1171,46 @@ mod archive_tests {
         let export_dir = TestDir::new("archive_export_out");
         let db_path = dir.join("studia.db");
         let db = Db::open(db_path.to_str().unwrap()).unwrap();
-        insert_plan(&db, "p1", "u1", "计划一");
+        insert_session(&db, "s1", "u1", "会话一");
 
         // 数据目录受路径守卫保护，归档文件需导出到数据目录之外。
         let target = export_dir.join("studia-archive.json");
-        let modules = vec!["plans".to_string()];
+        let modules = vec!["ai".to_string()];
         let saved = export_archive_to_file(&db, "u1", &modules, &target).unwrap();
         assert_eq!(saved, target);
         let raw = std::fs::read_to_string(&target).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["format"], "studia-archive");
-        assert_eq!(parsed["data"]["study_plans"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["data"]["chat_sessions"].as_array().unwrap().len(), 1);
 
         let guard = crate::path_guard::PathGuard::new(Some(&db_path), Some(&dir.join("backups")));
         assert!(guard.check_export_target(target.to_str().unwrap()).is_ok());
         assert!(guard.check_restore_source(target.to_str().unwrap()).is_ok());
         assert!(guard.check_restore_source(db_path.to_str().unwrap()).is_err());
 
-        db.with(|conn| conn.execute("DELETE FROM study_plans", []))
-            .unwrap();
+        db.with(|conn| conn.execute("DELETE FROM chat_sessions", [])).unwrap();
         let imported = import_archive_json(&db, "u2", &modules, &raw).unwrap();
-        assert_eq!(imported, vec!["plans"]);
+        assert_eq!(imported, vec!["ai"]);
         let user_id: String = db
             .with(|conn| {
-                conn.query_row("SELECT user_id FROM study_plans", [], |row| row.get(0))
+                conn.query_row(
+                    "SELECT user_id FROM chat_sessions WHERE id = 's1'",
+                    [],
+                    |row| row.get(0),
+                )
             })
             .unwrap();
         assert_eq!(user_id, "u2", "跨账号导入必须强制改写 user_id");
 
-        // 格式 / 版本 / data / 模块交集校验
+        // 格式 / 版本 / data / 模块交集 / 字段类型校验
         assert!(import_archive_json(&db, "u2", &modules, "not json").is_err());
         assert!(import_archive_json(&db, "u2", &modules, &raw.replace("studia-archive", "other")).is_err());
         assert!(import_archive_json(&db, "u2", &modules, &raw.replace("\"version\": 1", "\"version\": 2")).is_err());
         assert!(import_archive_json(&db, "u2", &modules, &raw.replace("\"data\"", "\"payload\"")).is_err());
-        assert!(import_archive_json(&db, "u2", &["ai".into()], &raw).is_err());
-        assert!(import_archive_json(
-            &db,
-            "u2",
-            &modules,
-            &raw.replace("\"start_date\": \"2026-01-01\"", "\"start_date\": [1, 2]")
-        )
-        .is_err());
+        assert!(import_archive_json(&db, "u2", &["documents".into()], &raw).is_err());
+        let bad_title = raw.replace("\"title\": \"会话一\"", "\"title\": [1, 2]");
+        assert_ne!(bad_title, raw);
+        assert!(import_archive_json(&db, "u2", &modules, &bad_title).is_err());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1345,7 +1218,7 @@ mod archive_tests {
     #[test]
     fn archive_import_rolls_back_entire_transaction_on_failure() {
         let state = test_state();
-        insert_plan(&state.db, "p-keep", "u1", "保留计划");
+        insert_session(&state.db, "s-keep", "u1", "保留会话");
         state
             .db
             .with(|conn| {
@@ -1358,42 +1231,42 @@ mod archive_tests {
             })
             .unwrap();
 
-        // 先删 documents 并插入新文档，再插入引用不存在文档的 chunks → 外键失败，应整体回滚。
+        // 文档先被替换并成功写入；随后导入 AI 会话时第二条主键冲突 → 两个模块都应整体回滚。
         let broken = json!({
             "format": "studia-archive",
             "version": 1,
-            "modules": ["plans", "documents"],
+            "modules": ["documents", "ai"],
             "data": {
-                "study_plans": [
-                    {"id": "p-new", "user_id": "u1", "name": "新计划", "start_date": "2026-01-01",
-                     "end_date": "2026-01-31", "created_at": "2026-01-01", "updated_at": "2026-01-01"}
-                ],
                 "documents": [
                     {"id": "d-new", "source": "new.md", "collection_id": "default", "indexed_at": "2026-01-01"}
                 ],
                 "chunks": [
-                    {"id": "c-orphan", "document_id": "d-missing", "text": "孤儿分片", "chunk_path": ""}
+                    {"id": "c-new", "document_id": "d-new", "text": "新正文", "chunk_path": ""}
+                ],
+                "chat_sessions": [
+                    {"user_id": "u1", "id": "s-new", "title": "新会话", "pinned": 0, "updated_at": 1, "data": "{}"},
+                    {"user_id": "u1", "id": "s-new", "title": "重复主键", "pinned": 0, "updated_at": 1, "data": "{}"}
                 ]
             }
         });
         assert!(
-            import_archive_json(&state.db, "u1", &["plans".into(), "documents".into()], &broken.to_string())
+            import_archive_json(&state.db, "u1", &["documents".into(), "ai".into()], &broken.to_string())
                 .is_err()
         );
-        let (plan_names, doc_sources, chunk_texts): (Vec<String>, Vec<String>, Vec<String>) = state
+        let (doc_sources, chunk_texts, sessions): (Vec<String>, Vec<String>, Vec<String>) = state
             .db
             .with(|conn| {
-                let mut stmt = conn.prepare("SELECT name FROM study_plans")?;
-                let plan_names = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut stmt = conn.prepare("SELECT source FROM documents")?;
-                let doc_sources = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let docs = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut stmt = conn.prepare("SELECT text FROM chunks")?;
-                let chunk_texts = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((plan_names, doc_sources, chunk_texts))
+                let chunks = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut stmt = conn.prepare("SELECT id FROM chat_sessions")?;
+                let sessions = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((docs, chunks, sessions))
             })
             .unwrap();
-        assert_eq!(plan_names, vec!["保留计划"]);
         assert_eq!(doc_sources, vec!["a.md"]);
         assert_eq!(chunk_texts, vec!["正文"]);
+        assert_eq!(sessions, vec!["s-keep"]);
     }
 }

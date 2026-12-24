@@ -1,23 +1,20 @@
 import { Button } from "@mantine/core";
-import { notifications } from "@mantine/notifications";
 import {
   IconArrowDown,
   IconBook2,
   IconChecklist,
   IconColumns2,
   IconPlus,
-  IconWand,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import Composer from "../components/composer/Composer";
 import ChunkDrawer from "../components/message/ChunkDrawer";
 import MessageAI from "../components/message/MessageAI";
 import MessageUser from "../components/message/MessageUser";
 import { MSG_GAP, useChatVirtualizer } from "../components/chat/useChatVirtualizer";
 import { useQueryStream } from "../hooks/useQueryStream";
-import { createMistake, weakPoints } from "../lib/studyApi";
-import { useAuthStore } from "../stores/authStore";
+import { homeQuestions } from "../lib/homeQuestions";
 import { useHistoryStore } from "../stores/historyStore";
 
 /** 距底部多近算「贴着底」（px）：此范围内流式更新才跟随滚底。 */
@@ -51,50 +48,44 @@ const SUGGESTIONS: Suggestion[] = [
   },
 ];
 
-/** 登录后按「未掌握薄弱点」定制建议问题：前两张按薄弱点出题，第三张保留通用总结。 */
-function suggestionsFromWeakPoints(names: string[]): Suggestion[] {
-  if (names.length === 0) return SUGGESTIONS;
-  const personalized: Suggestion[] = names.slice(0, 2).map((name) => ({
-    icon: IconWand,
-    title: `针对「${name}」出 3 道练习题`,
-    sub: "按你的薄弱点生成，附答案解析",
-    prompt: `请针对我的薄弱点「${name}」出 3 道由易到难的练习题，并给出答案和详细解析。若知识库中有相关资料，请优先依据资料并标注引用。`,
-  }));
-  return [...personalized, SUGGESTIONS[0]].slice(0, 3);
-}
-
 /** 对话页：顶部集合选择 + 空态引导 + 虚拟滚动消息 + 底部输入区。 */
 export default function ChatPage() {
   const { messages, streaming, reconnecting, ready, send, abort, retry } = useQueryStream();
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const [openChunkId, setOpenChunkId] = useState<string | null>(null);
   const [showJump, setShowJump] = useState(false);
-  const [suggestions, setSuggestions] = useState<Suggestion[]>(SUGGESTIONS);
   const currentSessionId = useHistoryStore((state) => state.currentSessionId);
   const createSession = useHistoryStore((state) => state.createSession);
-  const token = useAuthStore((state) => state.token);
+  const selectSession = useHistoryStore((state) => state.selectSession);
+  const historyReady = useHistoryStore((state) => state.hydrated);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const handledSearch = useRef<string | null>(null);
+  const [draftPrompt, setDraftPrompt] = useState<string | undefined>();
 
-  // 空态建议：登录后读取未掌握薄弱点，把「出练习题」换成针对性的问题。
   useEffect(() => {
-    if (!token) {
-      setSuggestions(SUGGESTIONS);
+    if (!location.search) {
+      handledSearch.current = null;
       return;
     }
-    let cancelled = false;
-    weakPoints()
-      .then((items) => {
-        if (cancelled) return;
-        const names = items
-          .filter((item) => item.status !== "resolved")
-          .map((item) => item.name)
-          .filter(Boolean);
-        setSuggestions(suggestionsFromWeakPoints(names));
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [token]);
+    if (!historyReady || handledSearch.current === location.search) return;
+    const params = new URLSearchParams(location.search);
+    const sessionId = params.get("session");
+    const example = params.get("example");
+    const legacyPrompt = params.get("prompt");
+    const prompt = homeQuestions.find((question) => question.id === example)?.text
+      ?? legacyPrompt?.trim().slice(0, 1000);
+    const chunkId = params.get("chunk");
+    const startNew = params.get("new") === "1";
+    if (!sessionId && example === null && legacyPrompt === null && chunkId === null && !startNew) return;
+
+    handledSearch.current = location.search;
+    if (sessionId !== null) selectSession(sessionId);
+    if (startNew) createSession();
+    if (prompt) setDraftPrompt(prompt);
+    if (chunkId !== null) setOpenChunkId(chunkId);
+    navigate(location.pathname, { replace: true });
+  }, [createSession, historyReady, location.pathname, location.search, navigate, selectSession]);
 
   // 打开引用抽屉时带上触发它的引用文本，抽屉内据此高亮原文位置。
   const openCitationText = useMemo(() => {
@@ -105,21 +96,6 @@ export default function ChatPage() {
     }
     return null;
   }, [openChunkId, messages]);
-
-  /** 对话里一键收录错题：问题作题目、AI 回答作答案与解析。 */
-  const collectMistake = useCallback(async (question: string, answer: string) => {
-    const title = question.length > 40 ? `${question.slice(0, 40)}…` : question;
-    try {
-      await createMistake({ title, content: question, answer, tags: "对话收录" });
-      notifications.show({ message: "已收录到错题本", color: "green" });
-    } catch (error) {
-      notifications.show({
-        message: `收录失败：${error instanceof Error ? error.message : String(error)}`,
-        color: "red",
-      });
-      throw error;
-    }
-  }, []);
 
   const { virtualizer, virtualItems, measureElement, scrollToBottom } = useChatVirtualizer(
     messages,
@@ -253,7 +229,6 @@ export default function ChatPage() {
                       userQuery={userQuery}
                       onRetry={retry}
                       onOpen={(id) => setOpenChunkId(id)}
-                      onCollect={collectMistake}
                     />
                   )}
                 </div>
@@ -293,10 +268,11 @@ export default function ChatPage() {
             onSend={send}
             onStop={abort}
             focusToken={currentSessionId}
+            initialValue={draftPrompt}
           />
           {ready && messages.length === 0 ? (
             <div className="ls-suggest" aria-label="试着提问">
-              {suggestions.map(({ icon: Icon, title, sub, prompt }) => (
+              {SUGGESTIONS.map(({ icon: Icon, title, sub, prompt }) => (
                 <button key={prompt} type="button" title={sub} onClick={() => ask(prompt)}>
                   <Icon size={17} stroke={1.75} /><span>{title}</span>
                 </button>

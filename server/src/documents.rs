@@ -54,6 +54,9 @@ pub struct ListDocumentsQuery {
     /// 可选集合过滤；缺省 / 空串 = 全库（向后兼容）。
     #[serde(default)]
     pub collection_id: Option<String>,
+    /// 首页可按最后索引时间排序，其余页面保留字母顺序。
+    #[serde(default)]
+    pub recent: bool,
 }
 
 /// 列出已摄入文档；空库返回 `[]` 而非 404。
@@ -64,20 +67,25 @@ pub async fn list_documents(
     let collection = normalize_collection_id(params.collection_id.as_deref());
 
     let items = match collection.as_deref() {
-        Some(id) => state
-            .store
-            .list_sources_in_collection(id)
-            .await
-            .map_err(AppError::internal)?
+        Some(id) => {
+            let sources = (if params.recent {
+                state.store.list_recent_sources_in_collection(id).await
+            } else {
+                state.store.list_sources_in_collection(id).await
+            })
+            .map_err(AppError::internal)?;
+            sources
             .into_iter()
             .map(|summary| DocumentItem::new(summary, Some(id)))
-            .collect(),
+            .collect()
+        }
         None => {
-            let summaries = state
-                .store
-                .list_sources()
-                .await
-                .map_err(AppError::internal)?;
+            let summaries = (if params.recent {
+                state.store.list_recent_sources().await
+            } else {
+                state.store.list_sources().await
+            })
+            .map_err(AppError::internal)?;
             // 全库视角要回答「删这行会动几个集合」，多一次聚合换掉误删风险，值得。
             let counts = state
                 .store

@@ -15,7 +15,7 @@ interface LocationState {
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as LocationState | null)?.from ?? "/study";
+  const from = (location.state as LocationState | null)?.from ?? "/";
 
   const login = useAuthStore((state) => state.login);
   const register = useAuthStore((state) => state.register);
@@ -70,13 +70,13 @@ export default function LoginPage() {
     <main className="ls-scroll sign-in">
       <aside className="login-art" aria-hidden="true"><div className="wordmark"><BrandMark size={37} />Studia</div></aside>
       <div className="login-pane">
-        <button type="button" className="text-link back" onClick={() => navigate("/")}>
+        <button type="button" className="text-link back" onClick={() => navigate("/chat")}>
           <IconArrowLeft size={16} />返回对话
         </button>
       <form className="ls-auth-card" onSubmit={(event) => { event.preventDefault(); if (!busy) void submit(); }}>
         <div className="ls-auth-head">
           <h1 className="ls-title">{mode === "login" ? "欢迎回来" : "创建本地账号"}</h1>
-          <p>{mode === "login" ? "登录 Studia，继续你的学习计划。" : "用于管理这台电脑上的学习计划、错题和复习记录。"}</p>
+          <p>{mode === "login" ? "登录 Studia，继续使用你的知识库与 AI 助手。" : "用于保存这台电脑上的知识库、对话记录与个人设置。"}</p>
         </div>
 
         <SegmentedControl
@@ -148,7 +148,7 @@ export default function LoginPage() {
             component="button"
             type="button"
             style={{ color: "var(--brand)", fontWeight: 500 }}
-            onClick={() => navigate("/")}
+            onClick={() => navigate("/chat")}
           >
             返回知识库对话
           </Anchor>

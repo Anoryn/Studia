@@ -913,11 +913,6 @@ pub fn now_iso() -> String {
         .to_string()
 }
 
-/// 今天的日期键 `YYYY-MM-DD`（本地时区）。
-pub fn today_str() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
 /// 生成 32 位十六进制 ID。
 pub fn new_id() -> String {
     format!(
@@ -937,97 +932,6 @@ pub fn new_token() -> String {
     )
 }
 
-/// 从「2026-12-21」「2026-12-21T10:00:00+08:00」这类输入里取出 `YYYY-MM-DD` 并校验合法性。
-pub fn normalize_date(input: &str) -> Result<String, AppError> {
-    let trimmed = input.trim();
-    let head: String = trimmed.chars().take(10).collect();
-    chrono::NaiveDate::parse_from_str(&head, "%Y-%m-%d")
-        .map(|date| date.format("%Y-%m-%d").to_string())
-        .map_err(|_| AppError::bad_request(format!("日期格式无效：`{input}`（应为 YYYY-MM-DD）")))
-}
-
-/// 两个日期之间的天数差（`end - start`，不含首尾补偿）。
-pub fn diff_days(start: &str, end: &str) -> i64 {
-    match (
-        chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d"),
-        chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d"),
-    ) {
-        (Ok(start), Ok(end)) => (end - start).num_days(),
-        _ => 0,
-    }
-}
-
-/// 含首尾的天数：同一天为 1。
-pub fn diff_days_inclusive(start: &str, end: &str) -> i64 {
-    diff_days(start, end) + 1
-}
-
-/// 逐日列出 `[start, end]` 的日期键（上限 3660 天防止异常输入撑爆内存）。
-pub fn each_date(start: &str, end: &str) -> Vec<String> {
-    let (Ok(start), Ok(end)) = (
-        chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d"),
-        chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d"),
-    ) else {
-        return Vec::new();
-    };
-    if end < start {
-        return Vec::new();
-    }
-
-    let mut dates = Vec::new();
-    let mut cursor = start;
-    while cursor <= end && dates.len() < 3660 {
-        dates.push(cursor.format("%Y-%m-%d").to_string());
-        match cursor.succ_opt() {
-            Some(next) => cursor = next,
-            None => break,
-        }
-    }
-    dates
-}
-
-/// 按逗号 / 中文逗号 / 顿号 / 分号 / 换行切分薄弱点并去重。
-/// 不按空白与「·」切分：「长难句 · 定语从句」应保持为一个完整知识点，
-/// 而不是被拆成「长难句」「·」「定语从句」三个半截词。
-pub fn parse_weak_points(raw: &str) -> Vec<String> {
-    let mut points = Vec::new();
-    for part in raw.split(|c: char| {
-        c == ','
-            || c == '\u{FF0C}'
-            || c == '\u{3001}'
-            || c == ';'
-            || c == '\u{FF1B}'
-            || c == '\n'
-            || c == '\r'
-    }) {
-        let point = part.trim().trim_matches('·').trim();
-        // 忽略纯符号项（例如只有「·」或「-」）
-        let has_content = point.chars().any(|c| c.is_alphanumeric());
-        if has_content && !points.iter().any(|existing| existing == point) {
-            points.push(point.to_string());
-        }
-    }
-    points
-}
-
-#[cfg(test)]
-mod weak_point_tests {
-    use super::parse_weak_points;
-
-    #[test]
-    fn keeps_dot_separated_names_whole() {
-        assert_eq!(
-            parse_weak_points("长难句 · 定语从句, 泰勒展开、极限计算；二重积分"),
-            vec!["长难句 · 定语从句", "泰勒展开", "极限计算", "二重积分"]
-        );
-    }
-
-    #[test]
-    fn drops_pure_symbols() {
-        assert!(parse_weak_points("·，、 ;").is_empty());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,22 +949,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 4);
-    }
-
-    #[test]
-    fn normalizes_dates_and_rejects_garbage() {
-        assert_eq!(normalize_date("2026-12-21T10:00:00+08:00").unwrap(), "2026-12-21");
-        assert!(normalize_date("2026/12/21").is_err());
-    }
-
-    #[test]
-    fn date_math_matches_inclusive_semantics() {
-        assert_eq!(diff_days_inclusive("2026-12-01", "2026-12-01"), 1);
-        assert_eq!(diff_days_inclusive("2026-12-01", "2026-12-31"), 31);
-        assert_eq!(
-            each_date("2026-12-30", "2027-01-02"),
-            vec!["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"]
-        );
     }
 
     #[test]
@@ -1116,14 +1004,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn splits_weak_points_on_mixed_separators() {
-        // 逗号 / 顿号 / 中文逗号 / 分号都是分隔符；名称内部的空格保留（如「泰勒 展开」不拆开）。
-        assert_eq!(
-            parse_weak_points("导数, 积分、极限  导数，概率"),
-            vec!["导数", "积分", "极限  导数", "概率"]
-        );
-    }
 }
 
 #[cfg(test)]

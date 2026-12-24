@@ -102,7 +102,7 @@ export default function HistoryDrawer() {
         className="ls-new-chat"
         onClick={() => {
           createSession();
-          goTo("/");
+          goTo("/chat");
         }}
       >
         <IconPlus size={15} stroke={2} />
@@ -120,7 +120,7 @@ export default function HistoryDrawer() {
       <HistoryList
         groups={groups}
         activeId={currentSessionId ?? undefined}
-        onSelect={(id) => { selectSession(id); goTo("/"); }}
+        onSelect={(id) => { selectSession(id); goTo("/chat"); }}
         onRename={renameSession}
         onTogglePin={togglePin}
         onDelete={deleteSession}

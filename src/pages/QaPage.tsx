@@ -10,9 +10,11 @@ import {
   IconSparkles,
   IconTrash,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import MarkdownBody from "../components/message/MarkdownBody";
+import QaHistoryRail from "../components/qa/QaHistoryRail";
 import { aiChatStream, type AiChatStreamHandle } from "../lib/api";
+import { buildQaTurns, pickActiveTurnId } from "../lib/qaHistory";
 import { aiChatClearHistory, aiChatHistory, type AiChatItem, type ChatCitation } from "../lib/studyApi";
 import type { Citation } from "../types/citation";
 
@@ -27,6 +29,9 @@ interface DisplayMessage {
   stopped?: boolean;
   grounded?: boolean;
 }
+
+/** scrollIntoView 贴底后会保留列表底部内边距，留出余量才能把这种位置识别为「已到底」。 */
+const BOTTOM_EPSILON_PX = 16;
 
 function toDisplay(item: AiChatItem): DisplayMessage {
   return {
@@ -59,11 +64,21 @@ export default function QaPage() {
   const [clearing, setClearing] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const scrollFrameRef = useRef<number | null>(null);
+  const scrollLockRef = useRef<{
+    scroller: HTMLDivElement;
+    timer: number;
+    onEnd: () => void;
+  } | null>(null);
   const handleRef = useRef<AiChatStreamHandle | null>(null);
   const pendingRef = useRef<{ userId: string; assistantId: string; question: string } | null>(null);
   /** 递增序号用于丢弃过期的 loadHistory 响应，避免与清屏竞态。 */
   const historySeqRef = useRef(0);
+  const turns = useMemo(() => buildQaTurns(messages), [messages]);
+  const turnIds = turns.map((turn) => turn.id).join("\n");
 
   const loadHistory = useCallback(async () => {
     const seq = ++historySeqRef.current;
@@ -84,6 +99,113 @@ export default function QaPage() {
   useEffect(() => {
     void loadHistory();
   }, [loadHistory]);
+
+  /** 按当前滚动位置刷新高亮项：越过阅读线的最后一问，或贴底时的最新一问。 */
+  const syncActiveTurn = useCallback(() => {
+    const scroller = listRef.current;
+    if (!scroller) return;
+    const positions = Array.from(
+      scroller.querySelectorAll<HTMLElement>("[data-qa-turn]"),
+      (node) => ({
+        id: node.dataset.qaTurn ?? "",
+        top: node.getBoundingClientRect().top,
+      }),
+    ).filter((position) => position.id !== "");
+    if (positions.length === 0) return;
+
+    const atBottom =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= BOTTOM_EPSILON_PX;
+    const anchor = scroller.getBoundingClientRect().top + Math.min(96, scroller.clientHeight * 0.22);
+    const nextId = atBottom
+      ? positions[positions.length - 1].id
+      : pickActiveTurnId(positions, anchor);
+    if (nextId) setActiveTurnId(nextId);
+  }, []);
+
+  useEffect(() => {
+    if (turns.length === 0) {
+      setActiveTurnId(null);
+      return;
+    }
+    setActiveTurnId((current) =>
+      current && turns.some((turn) => turn.id === current) ? current : null,
+    );
+    const frame = window.requestAnimationFrame(syncActiveTurn);
+    return () => window.cancelAnimationFrame(frame);
+    // 仅用户提问的 id 序列变化时重新定位；流式 token 更新不影响导航。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turnIds, syncActiveTurn]);
+
+  useEffect(
+    () => () => {
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
+      }
+      const lock = scrollLockRef.current;
+      if (lock) {
+        window.clearTimeout(lock.timer);
+        lock.scroller.removeEventListener("scrollend", lock.onEnd);
+        scrollLockRef.current = null;
+      }
+    },
+    [],
+  );
+
+  /** 列表滚动时用 rAF 节流更新当前提问；点击跳转期间由 scrollend 接管，避免高亮中途乱跳。 */
+  const trackScroll = () => {
+    if (scrollLockRef.current || scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      if (scrollLockRef.current) return;
+      syncActiveTurn();
+    });
+  };
+
+  /** 点击导航横线或历史条目：把对应提问滚到阅读区顶部，并短暂锁定高亮。 */
+  const scrollToTurn = (id: string) => {
+    const scroller = listRef.current;
+    if (!scroller) return;
+    const target = Array.from(scroller.querySelectorAll<HTMLElement>("[data-qa-turn]")).find(
+      (node) => node.dataset.qaTurn === id,
+    );
+    if (!target) return;
+
+    const previous = scrollLockRef.current;
+    if (previous) {
+      window.clearTimeout(previous.timer);
+      previous.scroller.removeEventListener("scrollend", previous.onEnd);
+      scrollLockRef.current = null;
+    }
+
+    setActiveTurnId(id);
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const top =
+      scroller.scrollTop +
+      target.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      8;
+    scroller.scrollTo({ top: Math.max(0, top), behavior: reduceMotion ? "auto" : "smooth" });
+    if (reduceMotion) {
+      window.requestAnimationFrame(syncActiveTurn);
+      return;
+    }
+
+    const finish = () => {
+      const lock = scrollLockRef.current;
+      if (!lock || lock.onEnd !== finish) return;
+      window.clearTimeout(lock.timer);
+      lock.scroller.removeEventListener("scrollend", finish);
+      scrollLockRef.current = null;
+      syncActiveTurn();
+    };
+    scroller.addEventListener("scrollend", finish, { once: true });
+    scrollLockRef.current = {
+      scroller,
+      timer: window.setTimeout(finish, 900),
+      onEnd: finish,
+    };
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -241,27 +363,32 @@ export default function QaPage() {
         </Alert>
       )}
 
-      {loadingHistory && messages.length === 0 ? (
-        <div className="ls-qa-loading">
-          <Loader size="sm" />
-        </div>
-      ) : messages.length === 0 ? (
-        <div className="ls-card ls-qa-empty">
-          <div className="ls-empty">
-            <div className="ls-empty-icon">
-              <IconMessageDots size={22} stroke={1.7} />
-            </div>
-            <div className="ls-empty-title">向 AI 助教提问</div>
-            <div className="ls-qa-empty-copy">
-              例如「二次型正定矩阵的判定方法」「英语阅读主旨题怎么定位」。系统会先在你的知识库中检索资料，再作答并标注引用编号。
+      <div className="ls-qa-main" data-history={turns.length > 0 ? "true" : undefined}>
+        {loadingHistory && messages.length === 0 ? (
+          <div className="ls-qa-loading">
+            <Loader size="sm" />
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="ls-card ls-qa-empty">
+            <div className="ls-empty">
+              <div className="ls-empty-icon">
+                <IconMessageDots size={22} stroke={1.7} />
+              </div>
+              <div className="ls-empty-title">向 AI 助教提问</div>
+              <div className="ls-qa-empty-copy">
+                例如「二次型正定矩阵的判定方法」「英语阅读主旨题怎么定位」。系统会先在你的知识库中检索资料，再作答并标注引用编号。
+              </div>
             </div>
           </div>
-        </div>
-      ) : (
-        <div className="ls-qa-list">
+        ) : (
+          <div ref={listRef} className="ls-qa-list" onScroll={trackScroll}>
           {messages.map((message) =>
             message.role === "user" ? (
-              <div key={message.id} className="ls-msg ls-msg-user-row ls-qa-message ls-qa-message-user">
+              <div
+                key={message.id}
+                className="ls-msg ls-msg-user-row ls-qa-message ls-qa-message-user"
+                data-qa-turn={message.id}
+              >
                 <div className="ls-bubble-user">
                   <div className="ls-qa-message-meta">
                     <span className="ls-qa-message-name">你</span>
@@ -364,8 +491,10 @@ export default function QaPage() {
             ),
           )}
           <div ref={bottomRef} />
-        </div>
-      )}
+          </div>
+        )}
+        <QaHistoryRail turns={turns} activeId={activeTurnId} onSelect={scrollToTurn} />
+      </div>
 
       {sendError && (
         <Alert className="ls-qa-alert" color="red" variant="light" icon={<IconAlertCircle size={16} />}>

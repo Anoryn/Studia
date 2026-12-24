@@ -15,9 +15,8 @@ const SERVER_HOST = "127.0.0.1";
 /** 仓库根。开发期把数据目录钉在仓库根，避免 exe 在 target/debug/ 下锚到不同库。 */
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-/** 开发期后端环境变量：把数据目录钉在仓库根（SQLite 与 LanceDB）。 */
+/** 开发期后端环境变量：把 SQLite 数据库固定在仓库根，避免落到 target/debug/ 下。 */
 const SERVER_ENV = {
-  LANCEDB_PATH: path.join(REPO_ROOT, "data", "lancedb"),
   STUDIA_DB_PATH: path.join(REPO_ROOT, "data", "studia.db"),
 };
 
@@ -140,7 +139,7 @@ async function main() {
     say("dev", `端口 ${SERVER_PORT} 已被占用，跳过后端启动（复用已有实例）`);
   } else {
     say("dev", `启动后端：cargo run -p server → http://${SERVER_HOST}:${SERVER_PORT}`);
-    say("dev", `数据目录固定为仓库根：${SERVER_ENV.LANCEDB_PATH}`);
+    say("dev", `数据库固定在仓库根：${SERVER_ENV.STUDIA_DB_PATH}`);
     start("server", "cargo run -p server", SERVER_ENV);
   }
 

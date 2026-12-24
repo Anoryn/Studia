@@ -1,0 +1,233 @@
+/* 智能答疑：页内提问导航。轨道只在存在提问时由 QaHistoryRail 挂载。 */
+
+[data-view="qa"] .ls-qa-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+[data-view="qa"] .ls-qa-main[data-history="true"] {
+  padding-right: 34px;
+}
+
+/* 常驻折叠态：一条提问一条短横线，贴在答疑阅读区右侧。 */
+.ls-qa-history {
+  position: absolute;
+  z-index: 20;
+  top: 8px;
+  bottom: 8px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.ls-qa-history-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  width: 30px;
+  max-height: 100%;
+  padding: 3px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.ls-qa-history-lines::-webkit-scrollbar {
+  display: none;
+}
+.ls-qa-history-tick {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  width: 30px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+.ls-qa-history-tick > span {
+  display: block;
+  width: 9px;
+  height: 2px;
+  border-radius: var(--r-pill);
+  /* 80% 混合后，浅色与深色底的对比度都略高于 3:1；细线保持安静，但仍然找得到。 */
+  background: color-mix(in srgb, var(--ink-3) 80%, transparent);
+  transition:
+    width var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease),
+    opacity var(--dur-2) var(--ease);
+}
+.ls-qa-history-tick:hover > span {
+  width: 17px;
+  background: var(--ink-2);
+}
+.ls-qa-history-tick[data-active="true"] > span {
+  width: 19px;
+  background: var(--brand);
+}
+.ls-qa-history-tick:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -3px;
+}
+
+/* 悬停 / 键盘聚焦展开：读出本页全部提问，点击任意一条跳回原文。 */
+.ls-qa-history-panel {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 12px);
+  display: flex;
+  flex-direction: column;
+  width: min(286px, calc(100vw - 44px));
+  max-height: min(60vh, 440px);
+  overflow: hidden;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(6px, -50%);
+  transition:
+    opacity var(--dur-2) var(--ease) var(--dur-2),
+    transform var(--dur-2) var(--ease-out) var(--dur-2),
+    visibility 0s linear 400ms;
+}
+/* 桥接面板与轨道之间的空隙，鼠标移向面板时不会中途收起。 */
+.ls-qa-history-panel::before {
+  position: absolute;
+  top: 0;
+  right: -14px;
+  bottom: 0;
+  width: 14px;
+  content: "";
+}
+.ls-qa-history:hover .ls-qa-history-panel,
+.ls-qa-history:has(:focus-visible) .ls-qa-history-panel {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(0, -50%);
+  transition:
+    opacity var(--dur-2) var(--ease),
+    transform var(--dur-2) var(--ease-out),
+    visibility 0s linear 0s;
+}
+.ls-qa-history-head {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.ls-qa-history-title {
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+.ls-qa-history-count {
+  color: var(--ink-3);
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+}
+.ls-qa-history-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.ls-qa-history-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 9px;
+  color: var(--ink-2);
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--dur-1) var(--ease),
+    background-color var(--dur-1) var(--ease);
+}
+.ls-qa-history-item:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+.ls-qa-history-item[data-active="true"] {
+  color: var(--ink);
+  background: var(--brand-soft);
+}
+.ls-qa-history-item:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+.ls-qa-history-order {
+  flex: none;
+  min-width: 14px;
+  padding-top: 1px;
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.9;
+}
+.ls-qa-history-item[data-active="true"] .ls-qa-history-order {
+  color: var(--brand);
+}
+.ls-qa-history-text {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+@media (max-width: 570px) {
+  [data-view="qa"] .ls-qa-main[data-history="true"] {
+    padding-right: 28px;
+  }
+  .ls-qa-history {
+    right: 0;
+  }
+  .ls-qa-history-lines,
+  .ls-qa-history-tick {
+    width: 26px;
+  }
+  .ls-qa-history-panel {
+    right: calc(100% + 10px);
+  }
+}
+@media (pointer: coarse) {
+  .ls-qa-history-tick {
+    height: 24px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ls-qa-history-tick > span,
+  .ls-qa-history-panel,
+  .ls-qa-history-item {
+    transition: none;
+  }
+}

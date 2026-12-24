@@ -6,7 +6,6 @@ members = ["src-tauri", "server"]
 version = "1.0.15"
 edition = "2021"
 license = "MIT"
-authors = ["Anoryn"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

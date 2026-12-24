@@ -154,7 +154,8 @@ impl ChunkStore {
         Ok(count > 0)
     }
 
-    /// 追加切片：按 `(source, collection_id)` 找或建文档，再写 chunks 正文与 vec0 向量。
+    /// 追加切片（仅测试使用）：按 `(source, collection_id)` 找或建文档，再写 chunks 正文与 vec0 向量。
+    #[cfg(test)]
     pub async fn append(&self, records: &[ChunkRecord]) -> Result<usize> {
         if records.is_empty() {
             return Ok(0);
@@ -349,10 +350,11 @@ impl ChunkStore {
         Ok(rows)
     }
 
-    /// 重建索引专用：在单个事务内按 chunk 逐个替换向量（不全局清空 `chunk_vectors`），
+    /// 重建索引专用（仅测试使用；生产重建走分批暂存）：在单个事务内按 chunk 逐个替换向量（不全局清空 `chunk_vectors`），
     /// 仅写入当前仍存在于 `chunks` 表的 chunk；重建期间新摄入文档的向量因此得以保留。
     /// 仅把本次**全部切片均完成重建**的文档标记为 `fingerprint`，避免把重建期间新增 /
     /// 替换文档误标成旧模型指纹。返回实际写入的向量条数。
+    #[cfg(test)]
     pub async fn replace_vectors_for_chunks(
         &self,
         vectors: &[(String, String, Vec<f32>)],
@@ -672,6 +674,27 @@ impl ChunkStore {
         Ok(rows)
     }
 
+    /// 首页最近知识库文档，按最后索引时间排序。
+    pub async fn list_recent_sources(&self) -> Result<Vec<SourceSummary>> {
+        if !self.table_exists().await? {
+            return Ok(Vec::new());
+        }
+        let rows = self.db.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.source, COUNT(*) FROM chunks c JOIN documents d ON d.id = c.document_id \
+                 GROUP BY d.source ORDER BY julianday(MAX(d.indexed_at)) DESC, d.source ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(SourceSummary {
+                    source: row.get::<_, String>(0)?,
+                    chunk_count: row.get::<_, i64>(1)? as usize,
+                })
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(rows)
+    }
+
     /// 按 `collection_id` 聚合集合列表。
     pub async fn list_collections(&self) -> Result<Vec<CollectionSummary>> {
         if !self.table_exists().await? {
@@ -787,6 +810,31 @@ impl ChunkStore {
             let mut stmt = conn.prepare(
                 "SELECT d.source, COUNT(*) FROM chunks c JOIN documents d ON d.id = c.document_id \
                  WHERE d.collection_id = ?1 GROUP BY d.source ORDER BY d.source ASC",
+            )?;
+            let mapped = stmt.query_map(params![collection_id], |row| {
+                Ok(SourceSummary {
+                    source: row.get::<_, String>(0)?,
+                    chunk_count: row.get::<_, i64>(1)? as usize,
+                })
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(rows)
+    }
+
+    /// 首页最近知识库文档，限定到一个集合并按最后索引时间排序。
+    pub async fn list_recent_sources_in_collection(
+        &self,
+        collection_id: &str,
+    ) -> Result<Vec<SourceSummary>> {
+        if !self.table_exists().await? {
+            return Ok(Vec::new());
+        }
+        let rows = self.db.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.source, COUNT(*) FROM chunks c JOIN documents d ON d.id = c.document_id \
+                 WHERE d.collection_id = ?1 GROUP BY d.source \
+                 ORDER BY julianday(MAX(d.indexed_at)) DESC, d.source ASC",
             )?;
             let mapped = stmt.query_map(params![collection_id], |row| {
                 Ok(SourceSummary {
@@ -1073,6 +1121,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recent_sources_use_index_time_without_changing_default_order() {
+        let (_dir, store) = temp_store("list_sources_recent").await;
+        store
+            .append(&[record("a-1", "a.md"), record("b-1", "b.md")])
+            .await
+            .expect("failed to append");
+        store
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE documents SET indexed_at = CASE source \
+                     WHEN 'a.md' THEN '2026-12-20T10:00:00.000+08:00' \
+                     ELSE '2026-12-21T10:00:00.000+08:00' END",
+                    [],
+                )
+            })
+            .expect("failed to update test timestamps");
+
+        let regular = store.list_sources().await.expect("list failed");
+        let recent = store.list_recent_sources().await.expect("recent list failed");
+
+        assert_eq!(regular[0].source, "a.md");
+        assert_eq!(recent[0].source, "b.md");
     }
 
     #[tokio::test]

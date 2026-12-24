@@ -21,7 +21,6 @@ tauri-build = { version = "=2.7.2", features = [] }
 [dependencies]
 tauri = { version = "=2.12.3", features = ["tray-icon"] }
 tauri-plugin-store = "2"
-tauri-plugin-notification = "2"
 # 原生「选择文件」对话框（DocumentsPage 的"选择文件"按钮）。
 # 前端对应 `@tauri-apps/plugin-dialog`，权限见 capabilities/default.json 的 `dialog:default`。
 tauri-plugin-dialog = "2"

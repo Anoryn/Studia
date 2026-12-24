@@ -10,6 +10,9 @@ export interface DropZoneProps {
   collectionLabel?: string;
   /** true：页面已有文档，收成一条紧凑工具栏；false：空态大拖拽区。 */
   compact?: boolean;
+  /** 从首页入口导航时自动打开文件选择器。 */
+  autoOpen?: boolean;
+  onAutoOpen?: () => void;
 }
 
 const DOC_EXTENSIONS = ["md", "txt", "pdf", "docx", "pptx", "xlsx", "png", "jpg", "jpeg", "webp"];
@@ -21,10 +24,13 @@ export default function DropZone({
   busyLabel,
   collectionLabel,
   compact = false,
+  autoOpen = false,
+  onAutoOpen,
 }: DropZoneProps) {
   const [dragging, setDragging] = useState(false);
   const [dragUnavailable, setDragUnavailable] = useState(false);
   const [pickHint, setPickHint] = useState<string | null>(null);
+  const autoOpened = useRef(false);
 
   const latest = useRef({ onIngest, busy });
   useEffect(() => {
@@ -80,6 +86,17 @@ export default function DropZone({
       setPickHint("仅桌面端支持文件选择，请在 Studia 窗口内使用");
     }
   };
+
+  useEffect(() => {
+    if (!autoOpen) {
+      autoOpened.current = false;
+      return;
+    }
+    if (autoOpened.current) return;
+    autoOpened.current = true;
+    onAutoOpen?.();
+    void pickFiles();
+  }, [autoOpen]);
 
   if (compact) {
     return (

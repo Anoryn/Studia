@@ -20,6 +20,8 @@ export interface ComposerProps {
   onStop: () => void;
   /** 该值变化时把焦点拉回输入框（传 currentSessionId 即可）。 */
   focusToken?: string | null;
+  /** 外部指定的草稿，例如首页的示例问题。 */
+  initialValue?: string;
 }
 
 /** 输入区：上下两行分别用于编辑与附件操作。
@@ -31,6 +33,7 @@ export default function Composer({
   onSend,
   onStop,
   focusToken,
+  initialValue,
 }: ComposerProps) {
   const [value, setValue] = useState("");
   const [image, setImage] = useState<string | null>(null);
@@ -43,6 +46,10 @@ export default function Composer({
   const generating = streaming || reconnecting;
   const busy = generating || disabled || isUploading || imageBusy;
   const canSend = (value.trim().length > 0 || image !== null) && !busy;
+
+  useEffect(() => {
+    if (initialValue !== undefined) setValue(initialValue);
+  }, [initialValue]);
 
   useEffect(() => {
     if (focusToken != null) inputRef.current?.focus();
